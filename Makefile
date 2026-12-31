@@ -27,6 +27,7 @@ check:
 	python3 tests/installer_guest.py
 	python3 tests/paired.py
 	/usr/bin/python3 -IS tests/snapshot.py
+	/usr/bin/python3 -IS tests/drive.py
 ifeq ($(shell uname -s),Darwin)
 	clang $(MAC_CFLAGS) tests/macos_wait.c -o .build/test-macos-wait
 	.build/test-macos-wait
@@ -55,6 +56,7 @@ browser-image: .build/agent
 
 browser-test: .build/blood-sandbox browser-image
 	python3 tests/browser.py
+	python3 tests/drive.py --vm
 
 acceptance: build
 	python3 tests/boots.py 100
@@ -69,7 +71,7 @@ test: check acceptance browser-test full-image
 	python3 tests/relocation.py
 	python3 tests/agent.py
 
-ADAPTER := pkg/cli/snapshot.py pkg/cli/assets.py pkg/cli/markdown.py pkg/cli/page.py pkg/cli/web.py pkg/cli/crawl.py pkg/cli/agent.py pkg/cli/playground.py pkg/cli/adapter.py \
+ADAPTER := pkg/cli/snapshot.py pkg/cli/assets.py pkg/cli/markdown.py pkg/cli/page.py pkg/cli/web.py pkg/cli/crawl.py pkg/cli/drive.py pkg/cli/agent.py pkg/cli/playground.py pkg/cli/adapter.py \
            $(wildcard examples/tour/*.blood)
 .build/adapter.inc: Makefile packaging/embed.py $(ADAPTER)
 	python3 packaging/embed.py $(ADAPTER) > $@.tmp

@@ -139,7 +139,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         if help_flag(name) && std.sys.Env.arg(2) is .None {
             return show_help(command)?
         }
-        if command is "browser" | "scrape" | "map" | "crawl" | "agent" | "playground" { return adapter()? }
+        if command is "browser" | "scrape" | "map" | "crawl" | "drive" | "agent" | "playground" { return adapter()? }
         if command == "shell" {
             let .Some(opts) = startup(1, true, false) else {
                 std.sys.Stdio.eprintln("expected shell [--ttl TIME] [--languages LIST|none] [--browser]")

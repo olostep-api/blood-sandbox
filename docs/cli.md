@@ -24,6 +24,7 @@ blood-sandbox run -- uname --help   # Show help for uname inside the guest
 | `doctor` | Check the host and selected runtime packs without booting. |
 | `create --name ID [--ttl 10m]` | Start a [session](#sessions) with a reusable workspace. |
 | `exec ID FILE` or `exec ID -- COMMAND` | Run a file or command in that session. |
+| `drive --session ID --start 'COMMAND' STEPS.json` | [Start a web app in that session](#test-a-web-app), use its pages and check them. |
 | `write ID NAME` or `read ID NAME` | Copy text from stdin to the workspace or return a file on stdout. |
 | `ls` | List your sessions. |
 | `inspect ID` | Check readiness and network status. |
@@ -142,6 +143,31 @@ Each command starts a new process. The workspace lasts until you destroy the VM 
 - The CLI propagates guest status. It uses 64 for usage errors, 124 for timeouts and 125 for infrastructure or output-limit failures. The SDK distinguishes guest exits from sandbox errors.
 
 </details>
+
+## Test a web app
+
+`drive` starts an app inside a session, opens its pages in Blood Browser, and clicks, types and checks text using [Bloodwright](https://github.com/raihankhan-rk/bloodwright). Everything stays in the VM.
+
+~~~sh
+blood-sandbox create --name demo --languages python --browser
+blood-sandbox write demo app.py < app.py
+blood-sandbox drive --session demo --start 'python3 app.py' - <<'JSON'
+[{"action": "open", "url": "http://127.0.0.1:8000/"},
+ {"action": "fill", "target": "#name", "value": "Ada"},
+ {"action": "click", "target": "button"},
+ {"action": "expect", "target": "#status", "text": "Saved"}]
+JSON
+~~~
+
+It prints each step, then the final page as an outline and any console errors. The exit code is 1 if a step fails, and stderr has the reason and the app's output. With `--json`, read `steps`, `page`, `url`, `title` and `consoleErrors`.
+
+- The first step must open `http://127.0.0.1:PORT/`, and the app must listen on that port within 6 seconds. Later `open` steps can use a path.
+- After a click, use `expect` to wait up to 3 seconds for the next page. `text` reads what is there now.
+- The app stops when the command returns. Files stay in the session, but in-memory state does not.
+- All steps share one command, so the limit is about 14 seconds and 64 steps. Pages over 200 KB as an outline are left out; read parts with `text`.
+- There is no internet access. For live pages, use [`browser`, `scrape` or `crawl`](#blood-browser).
+
+See `blood-sandbox help drive` for every action.
 
 ## For agents
 

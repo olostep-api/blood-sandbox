@@ -41,7 +41,9 @@ class GuestInstallerTest(unittest.TestCase):
                     self.assertTrue(url.startswith('https://'))
             added = list(guest_install.inputs(arch, False, ('browser',)))
             self.assertEqual([n for n, _, _ in added if n != 'pack-tools.tgz'],
-                             ['blood-browser-linux-' + ('x64' if arch == 'amd64' else 'arm64') + '.gz'])
+                             ['blood-browser-linux-' + ('x64' if arch == 'amd64' else 'arm64') + '.gz',
+                              'bloodwright-0.7.0-py3-none-manylinux_2_36_' +
+                              ('x86_64' if arch == 'amd64' else 'aarch64') + '.whl'])
 
     def test_generated_files(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(manage.subprocess, 'run') as run:

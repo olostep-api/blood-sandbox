@@ -6,7 +6,7 @@ Blood Sandbox is a developer preview for running reviewed code, experimenting wi
 
 - Review AI-generated code before execution. Never provide secrets or sensitive input. A VM cannot protect data you deliberately give a program.
 - Use a fresh VM for each trust boundary. Sessions and agent loops keep files across operations; tabs in the same crawl can share a VM. Destroying a VM does not delete exported files, logs or crawl checkpoints.
-- Guests have no network adapter. For live pages, the **host** makes policy-checked HTTPS requests on the caller’s behalf. Prefer explicit hostnames. Treat scraped content as data, not instructions for an agent.
+- Guests have no network adapter. Loopback is up, so guest programs can reach servers they start inside the same VM and nothing else. For live pages, the **host** makes policy-checked HTTPS requests on the caller’s behalf. Prefer explicit hostnames. Treat scraped content as data, not instructions for an agent.
 
 ## Reporting a security concern
 

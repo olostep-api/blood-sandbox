@@ -6,6 +6,9 @@ OPERATIONS = {
     'write': {'name': 'page.html', 'text': '<h1>42</h1>'},
     'read': {'name': 'page.html'},
     'browser': {'action': 'markdown', 'name': 'page.html'},
+    'drive': {'start': 'python3 app.py', 'steps': [{'action': 'open', 'url': 'http://127.0.0.1:8000/'},
+                                                   {'action': 'click', 'target': 'button'},
+                                                   {'action': 'expect', 'target': '#status', 'text': 'Saved'}]},
 }
 
 
@@ -24,6 +27,8 @@ def operation(vm, request, result):
                 sum(len(s.encode()) + 1 for s in argv) > 16384):
             raise ValueError('expected 1-64 arguments within 16384 bytes')
         return invoke(['exec', vm, '--', *argv], b'')
+    if op == 'drive':
+        return drive(vm, request['start'], request['steps'], result)
     if not all(isinstance(s, str) for s in request.values()):
         raise ValueError('expected string fields')
     if op == 'run':

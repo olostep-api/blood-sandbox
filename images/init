@@ -31,6 +31,8 @@ esac
 if [ -n "$layers" ]; then
     /bin/busybox ln -s /tools/bin/* /bin/
 fi
+# Loopback only, so a guest program can reach a server it started. There is no NIC.
+/bin/busybox ip link set lo up
 /bin/agent || echo "guest agent failed: $?" >&2
 # Keep PID 1 alive until the host has read the final response and stops the VM.
 exec sleep 60

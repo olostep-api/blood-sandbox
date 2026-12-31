@@ -6,6 +6,7 @@ The [MIT license](LICENSE) covers Blood Sandbox's original software and document
 | --- | --- | --- |
 | [Blood 0.0.23](https://github.com/anomalyco/blood) | Host and guest builds, in-guest compiler and standard library | [MIT](https://github.com/anomalyco/blood/blob/v0.0.23/LICENSE) |
 | [Blood Browser 0.1.14](https://github.com/context-dot-dev/blood-browser) | Browser inside the guest | [MIT](https://github.com/context-dot-dev/blood-browser/blob/v0.1.14/LICENSE) and [third-party notices](https://github.com/context-dot-dev/blood-browser/blob/v0.1.14/THIRD-PARTY.md) |
+| [Bloodwright 0.7.0](https://github.com/raihankhan-rk/bloodwright) | Browser driver inside the guest, for `drive` | [Apache-2.0](https://github.com/raihankhan-rk/bloodwright/blob/v0.7.0/LICENSE). Only the native binary from the PyPI wheel; the license is at `/tools/bloodwright-LICENSE` |
 | Firecracker and jailer 1.19.0 | Linux host | [Apache-2.0](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/LICENSE) |
 | Linux kernel and BusyBox | Guest boot and utilities | [Linux](https://www.kernel.org/doc/html/latest/process/license-rules.html) and [BusyBox](https://busybox.net/license.html) GPL terms; see [ARM64](images/fetch.sh) and [x86-64](images/x86.sh) inputs |
 | Debian packages, including Python, Bash, Clang and LLD | Full guest userland | Per-package copyright files under `/usr/share/doc` in the full guest. Package lists: [ARM64](images/debian-arm64.lock), [AMD64](images/debian-amd64.lock) |

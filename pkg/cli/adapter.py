@@ -23,6 +23,7 @@ COMMANDS = {
     'scrape': 'URL [--no-js] [-o PAGE.md] [--screenshot PAGE.png] [--html-only] [--allow-host HOST ... | --allow-all-hosts]',
     'map': 'URL [--no-js] [--limit N] [--max-depth N] [--concurrency N] [--delay-ms N] [--timeout SEC] [--max-download-mib N] [-o links.txt] [--allow-host HOST ... | --allow-all-hosts]',
     'crawl': 'URL [--no-js] [--limit N] [--max-depth N] [--concurrency N] [--delay-ms N] [--timeout SEC] [--max-download-mib N] [--resume DIR] [-o pages.jsonl] [--allow-host HOST ... | --allow-all-hosts]',
+    'drive': "--session ID --start 'COMMAND' (STEPS.json | -)",
     'browser': ("screenshot|markdown (URL [--allow-host HOST_OR_*.DOMAIN ... | --allow-all-hosts] "
                 '[--html-only] | - | --session ID --file NAME) '
                 '[--no-js] [-o PATH] [--viewport WxH] [--max-html-mib N] [--screenshot PNG (markdown URL or stdin only)]'),
@@ -235,6 +236,8 @@ def dispatch(args, result, stream=None):
         raise ValueError('expected one operation from blood-sandbox --json help')
     if verb in ('browser', 'scrape', 'map', 'crawl') and args[1:] not in (['--help'], ['-h']):
         return browser(args[1:], result, verb, stream)
+    if verb == 'drive' and args[1:] not in (['--help'], ['-h']):
+        return drive_command(args[1:], result)
     code, phase, out, err = invoke(args)
     if not code and phase == 'control':
         if verb == 'ls':

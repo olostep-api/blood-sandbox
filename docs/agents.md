@@ -16,7 +16,13 @@ blood-sandbox agent --languages blood,python --browser <<'JSON'
 JSON
 ```
 
-These five requests illustrate all operations. See `agent.examples` in discovery. `browser` also supports `screenshot` and returns `stdoutBase64` for PNGs. The caller selects packs and TTL at startup. Requests cannot select a different VM, host file, URL or host output path. Use `--json browser` separately for a caller-approved URL or artifact destination. Processes start fresh inside the same workspace; variables do not persist across calls.
+These requests cover every operation except `drive`, which [starts a web app and checks its pages](cli.md#test-a-web-app):
+
+```json
+{"op":"drive","start":"python3 app.py","steps":[{"action":"open","url":"http://127.0.0.1:8000/"},{"action":"click","target":"button"},{"action":"expect","target":"#status","text":"Saved"}]}
+```
+
+See `agent.examples` in discovery. `browser` also supports `screenshot` and returns `stdoutBase64` for PNGs. The caller selects packs and TTL at startup. Requests cannot select a different VM, host file, URL or host output path. Use `--json browser` separately for a caller-approved URL or artifact destination. Processes start fresh inside the same workspace; variables do not persist across calls.
 
 Send at most 128 KiB per line including newline. Use the result's `exitCode` for each operation, not the loop's exit status. Invalid input or a compile failure can be corrected in the next request. An oversized line, setup failure (125), timeout or truncated output ends the loop. If startup fails, the first and only result describes the failure. The CLI runs the loop locally; it does not listen on a port.
 
