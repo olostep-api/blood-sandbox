@@ -8,6 +8,17 @@ import time
 
 
 CRAWL_BATCH = 100
+CRAWL_WINDOW = 8  # Finished pages per tab held back so output stays in discovery order.
+CRAWL_ATTEMPTS = 3  # Browser VMs a page may break before it is recorded as an error.
+
+
+def vm_failure(task):
+    # A page error (_SnapshotError) is recorded for that page. Anything else from
+    # a tab means the VM or its DevTools pipe failed (the same set run_browser
+    # treats as a failed capture), so the whole VM is retired.
+    error = task.exception()
+    return (isinstance(error, (ValueError, OSError, LookupError, AttributeError, TypeError, RecursionError))
+            and not isinstance(error, _SnapshotError))
 
 
 @contextmanager
@@ -53,11 +64,31 @@ class Crawl:
         self.scheduled = set()
         self.out = bytearray()
         self.count = self.failed = self.size = self.boots = 0
+        # Browser VM failures (a crashed tab, a dead DevTools pipe) retry the
+        # unfinished pages in a fresh VM with fewer tabs instead of ending the crawl.
+        self.tabs = opt.concurrency
+        self.vm_failures = 0
+        self.retry = None
+        self.attempts = {}
+        self.give_up = set()
+        self.claimed = {}
 
     def visit(self, browser, url, depth):
+        if url in self.give_up:
+            error = _SnapshotError(f'browser VM failed {CRAWL_ATTEMPTS} times on this page')
+            if not depth:
+                raise error
+            return dict(url=url, depth=depth, error=str(error)), []
+        claimed = self.claimed.setdefault(url, [])
+
+        def check(parts, deadline, context):
+            # Remember what this attempt marked visited, so a retry can release it.
+            self.scope.check(parts, deadline, context)
+            claimed.append(page_key(parts))
+
         page = {}
         try:
-            text, _ = browser.visit(self.opt, url, self.limit, page, check_page=self.scope.check,
+            text, _ = browser.visit(self.opt, url, self.limit, page, check_page=check,
                                     links=depth < self.opt.max_depth and self.opt.limit > 1)
         except _SnapshotError as error:
             if not depth:
@@ -151,29 +182,69 @@ class Crawl:
             self.pending.popleft()
 
     def batch(self, browser):
-        # Keep a bounded in-flight window. Drain in discovery order so a fast
-        # sibling cannot jump ahead in the output or take the last link slots.
+        # Record in discovery order so a fast sibling cannot jump ahead in the
+        # output or take the last link slots. A free tab starts the next page
+        # while an older, slower page is still loading (no head-of-line wait);
+        # finished pages wait in a bounded window until their turn.
+        from concurrent.futures import FIRST_COMPLETED, wait
         active = deque()
         stop = min(self.opt.limit, self.count + CRAWL_BATCH)
         rotate_at = time.monotonic() + 7
-        with ThreadPoolExecutor(max_workers=self.opt.concurrency) as tabs:
+        window = CRAWL_WINDOW * self.tabs
+        with ThreadPoolExecutor(max_workers=self.tabs) as tabs:
             while self.pending or active:
                 self.discard_seen()
-                while (self.pending and len(active) < self.opt.concurrency
+                if broken := [url for url, _, task in active if task.done() and vm_failure(task)]:
+                    # One crashed tab usually means the VM is out of memory and
+                    # its siblings will stall until the VM deadline. Stop it now;
+                    # run() retries the unfinished pages in order in a new VM.
+                    self.retry = list(active), broken
+                    browser.proc.kill()
+                    break
+                # One snapshot drives both the refill and the wait below. Two
+                # separate looks race with a page finishing in between.
+                loading = [task for _, _, task in active if not task.done()]
+                while (self.pending and len(loading) < self.tabs and len(active) < window
                        and self.count + len(active) < stop and not self.budget.failure()
                        and browser.has_capacity() and time.monotonic() < rotate_at
-                       and len(active) * self.scope.delay < 4):
+                       and len(loading) * self.scope.delay < 4):
                     url, depth = self.pending.popleft()
-                    active.append((url, tabs.submit(self.visit, browser, url, depth)))
+                    active.append((url, depth, tabs.submit(self.visit, browser, url, depth)))
+                    loading.append(active[-1][2])
                     self.discard_seen()
                 if not active:
                     break
-                url, task = active.popleft()
+                if not active[0][2].done():
+                    # Wake when any page finishes (the oldest included), then
+                    # refill free tabs. Never block on the oldest page alone.
+                    wait(loading, return_when=FIRST_COMPLETED)
+                    continue
+                if vm_failure(active[0][2]):
+                    continue  # Failed after the check above; done is final, so it is caught there.
+                url, _, task = active.popleft()
                 row, links = task.result()
+                self.claimed.pop(url, None)
                 if self.budget.failure():
                     break
                 self.record(url, row, links)
         return b'', b''
+
+    def requeue(self):
+        # Called after run_browser returns, when no thread of the failed VM can
+        # still mark pages visited. Output order is unchanged: the unfinished
+        # pages were the oldest unrecorded ones, so they go back to the front.
+        active, broken = self.retry
+        self.retry = None
+        self.vm_failures += 1
+        for url in broken:
+            self.attempts[url] = self.attempts.get(url, 0) + 1
+            if self.attempts[url] >= CRAWL_ATTEMPTS:
+                self.give_up.add(url)
+        for url, depth, _ in reversed(active):
+            for key in self.claimed.pop(url, ()):
+                self.scope.visited.discard(key)
+            self.pending.appendleft((url, depth))
+        self.tabs = max(1, self.tabs // 2)
 
     def run(self, result):
         while self.pending and self.count < self.opt.limit:
@@ -187,6 +258,11 @@ class Crawl:
             status, phase, _, err, _ = run_browser(self.opt, self.allowed, self.batch, crawl=self.budget)
             if failure := self.budget.failure():
                 return failure
+            if self.retry:
+                # Bounded: every failure blames at least one page, and a page
+                # blamed CRAWL_ATTEMPTS times becomes an error row.
+                self.requeue()
+                continue
             if status:
                 return status, phase, b'', err
             if self.count == before:
@@ -194,6 +270,8 @@ class Crawl:
         result.update(count=self.count, failed=self.failed, bytes=self.size, vms=self.boots,
                       downloadBytes=self.opt.max_download_mib * MIB - self.budget.remaining,
                       mediaType='application/x-ndjson')
+        if self.vm_failures:
+            result.update(vmFailures=self.vm_failures, concurrency=self.tabs)
         return 0, 'execution', bytes(self.out), b''
 
 
