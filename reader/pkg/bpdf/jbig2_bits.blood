@@ -1,0 +1,133 @@
+/// JBIG2 bitmaps (ITU-T T.88): drawing, and the two ways to code pixels one by one.
+namespace bpdf
+
+/// One byte a pixel, 1 is black.
+struct Bitmap { w: u64, h: u64, px: Vec<u8> }
+
+fn blank(w: u64, h: u64, v: u8) -> Bitmap { Bitmap { w, h, px: Vec.filled(w * h, v) } }
+
+@inline
+fn dot(b: Bitmap, x: i64, y: i64) -> u32 {
+    if x < 0 || y < 0 || x >= b.w.to_i64() || y >= b.h.to_i64() { 0 } else { b.px[y.to_u64() * b.w + x.to_u64()].to_u32() }
+}
+
+/// Puts `b` on `page` at (x, y). `op`: 0 or, 1 and, 2 exclusive or, 3 equal, 4 replace.
+fn put_bitmap(mut page: Bitmap, b: Bitmap, x: i64, y: i64, op: u32) {
+    let first = std.num.max(0 - x, 0)
+    let last = std.num.min(b.w.to_i64(), page.w.to_i64() - x)
+    if first >= last { return }
+    let n = (last - first).to_u64()
+    for r in 0..b.h {
+        let to = y + r.to_i64()
+        if to < 0 || to >= page.h.to_i64() { continue }
+        let p = to.to_u64() * page.w + (x + first).to_u64()
+        let q = r * b.w + first.to_u64()
+        if op == 0 { for i in 0..n { page.px[p + i] = page.px[p + i] | b.px[q + i] } }
+        else if op == 1 { for i in 0..n { page.px[p + i] = page.px[p + i] & b.px[q + i] } }
+        else if op == 2 { for i in 0..n { page.px[p + i] = page.px[p + i] ^ b.px[q + i] } }
+        else if op == 3 { for i in 0..n { page.px[p + i] = 1 - (page.px[p + i] ^ b.px[q + i]) } }
+        else { for i in 0..n { page.px[p + i] = b.px[q + i] } }
+    }
+}
+
+/// The part of `b` that starts at column `x` and is `w` wide.
+fn cut_columns(b: Bitmap, x: u64, w: u64) -> Bitmap {
+    let out = blank(w, b.h, 0)
+    for y in 0..b.h { for i in 0..w { if x + i < b.w { out.px[y * w + i] = b.px[y * b.w + x + i] } } }
+    out
+}
+
+/// The neighbours a pixel is guessed from: how far they reach to the right in the rows above, and
+/// where their bits go. `free` are the bits of the neighbours a file may place elsewhere.
+@derive(Copy)
+priv struct Near { right1: u64, bits1: u32, shift1: u32, right2: u64, bits2: u32, shift2: u32, bits0: u32, same: u64 }
+
+priv fn near_of(template: u32) -> Near {
+    if template == 0 { Near { right1: 3, bits1: 7, shift1: 4, right2: 2, bits2: 5, shift2: 11, bits0: 4, same: 0x9B25 } }
+    else if template == 1 { Near { right1: 3, bits1: 6, shift1: 3, right2: 2, bits2: 4, shift2: 9, bits0: 3, same: 0x0795 } }
+    else if template == 2 { Near { right1: 2, bits1: 5, shift1: 2, right2: 1, bits2: 3, shift2: 7, bits0: 2, same: 0x00E5 } }
+    else { Near { right1: 2, bits1: 6, shift1: 4, right2: 1, bits2: 0, shift2: 10, bits0: 4, same: 0x0195 } }
+}
+
+/// Where the movable neighbours are unless the file says otherwise, and their bits.
+fn usual_places(template: u32) -> Vec<(i64, i64)> {
+    if template == 0 { [(3i64, -1i64), (-3, -1), (2, -2), (-2, -2)] } else if template == 1 { [(3i64, -1i64)] } else { [(2i64, -1i64)] }
+}
+
+priv fn free_bits(template: u32) -> Vec<u32> { if template == 0 { [4u32, 10, 11, 15] } else if template == 1 { [3u32] } else if template == 2 { [2u32] } else { [4u32] } }
+
+/// How many contexts a template needs.
+fn contexts_of(template: u32) -> u64 { if template == 0 { 65536 } else if template == 1 { 8192 } else { 1024 } }
+
+/// Pixels guessed from their neighbours (6.2). `typical`: rows equal to the one above are marked.
+/// Pixels set in `skip` are white and not in the data.
+fn read_generic(d: [u8], mut m: Mq, mut cx: [u8], w: u64, h: u64, template: u32, typical: bool, places: Vec<(i64, i64)>, skip: Option<Bitmap>) -> Bitmap {
+    let out = blank(w, h, 0)
+    let s = near_of(template)
+    let usual = usual_places(template)
+    let bits = free_bits(template)
+    let moved: Vec<(i64, i64, u32)> = []
+    for i in 0..usual.len() { if i < places.len() && (places[i].0 != usual[i].0 || places[i].1 != usual[i].1) { moved.push((places[i].0, places[i].1, bits[i])) } }
+    let mask0 = (1u32 << s.bits0) - 1
+    let mask1 = (1u32 << s.bits1) - 1
+    let mask2 = (1u32 << s.bits2) - 1
+    // The two rows above, with room for looking right of the last pixel.
+    let up1: Vec<u8> = Vec.filled(w + 4, 0)
+    let up2: Vec<u8> = Vec.filled(w + 4, 0)
+    let same = false
+    for y in 0..h {
+        if typical && mq_bit(d, mut m, mut cx, s.same) == 1 { same = !same }
+        let row = y * w
+        if same {
+            if y > 0 { for x in 0..w { out.px[row + x] = up1[x] } }
+        } else {
+            let c0: u32 = 0
+            let c1: u32 = 0
+            let c2: u32 = 0
+            for x in 0..s.right1 { c1 = c1 * 2 + (if x < w { up1[x].to_u32() } else { 0 }) }
+            for x in 0..s.right2 { c2 = c2 * 2 + (if x < w { up2[x].to_u32() } else { 0 }) }
+            for x in 0..w {
+                c1 = ((c1 << 1) | up1[x + s.right1].to_u32()) & mask1
+                c2 = ((c2 << 1) | up2[x + s.right2].to_u32()) & mask2
+                let c = (c2 << s.shift2) | (c1 << s.shift1) | c0
+                for (ax, ay, b) in moved { c = (c & (0xFFFF ^ (1u32 << b))) | (dot(out, x.to_i64() + ax, y.to_i64() + ay) << b) }
+                let v: u32 = 0
+                if skip is .Some(k) { if k.px[row + x] == 0 { v = mq_bit(d, mut m, mut cx, c.to_u64()) } } else { v = mq_bit(d, mut m, mut cx, c.to_u64()) }
+                out.px[row + x] = v.to_u8()
+                c0 = ((c0 << 1) | v) & mask0
+            }
+        }
+        for x in 0..w { up2[x] = up1[x]; up1[x] = out.px[row + x] }
+    }
+    out
+}
+
+/// Pixels guessed from a similar bitmap that is known already (6.3), which lies (dx, dy) further.
+fn read_refined(d: [u8], mut m: Mq, mut cx: [u8], w: u64, h: u64, template: u32, like: Bitmap, dx: i64, dy: i64, typical: bool, places: Vec<(i64, i64)>) -> Bitmap {
+    let out = blank(w, h, 0)
+    let near = if places.len() == 2 { places[0] } else { (-1i64, -1i64) }
+    let far = if places.len() == 2 { places[1] } else { (-1i64, -1i64) }
+    let same = false
+    for yy in 0..h {
+        let y = yy.to_i64()
+        if typical && mq_bit(d, mut m, mut cx, if template == 0 { 0x100 } else { 0x80 }) == 1 { same = !same }
+        for xx in 0..w {
+            let x = xx.to_i64()
+            let u = x - dx
+            let v = y - dy
+            // The nine pixels around the same place in the other bitmap.
+            let top = (dot(like, u - 1, v - 1) << 2) | (dot(like, u, v - 1) << 1) | dot(like, u + 1, v - 1)
+            let mid = (dot(like, u - 1, v) << 2) | (dot(like, u, v) << 1) | dot(like, u + 1, v)
+            let low = (dot(like, u - 1, v + 1) << 2) | (dot(like, u, v + 1) << 1) | dot(like, u + 1, v + 1)
+            if same && ((top == 0 && mid == 0 && low == 0) || (top == 7 && mid == 7 && low == 7)) { out.px[yy * w + xx] = (mid & 1).to_u8(); continue }
+            let c = dot(out, x - 1, y) | (dot(out, x + 1, y - 1) << 1) | (dot(out, x, y - 1) << 2)
+            if template == 0 {
+                c = c | (dot(out, x + near.0, y + near.1) << 3) | (low << 4) | (mid << 7) | ((top & 3) << 10) | (dot(like, u + far.0, v + far.1) << 12)
+            } else {
+                c = c | (dot(out, x - 1, y - 1) << 3) | ((low & 3) << 4) | (mid << 6) | (((top >> 1) & 1) << 9)
+            }
+            out.px[yy * w + xx] = mq_bit(d, mut m, mut cx, c.to_u64()).to_u8()
+        }
+    }
+    out
+}

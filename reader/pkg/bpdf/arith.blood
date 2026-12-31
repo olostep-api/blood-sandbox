@@ -1,0 +1,89 @@
+/// The adaptive arithmetic decoder that JBIG2 and JPEG 2000 share (ITU-T T.88 annex E, T.800 annex C).
+namespace bpdf
+
+// For each state * 2 + likely bit: the size of the unlikely part, then the next state after a
+// likely and after an unlikely bit, written the same way.
+const STATES: [u32; 94] = [
+    0x56010203, 0x56010302, 0x3401040C, 0x3401050D, 0x18010612, 0x18010713, 0x0AC10818, 0x0AC10919,
+    0x05210A3A, 0x05210B3B, 0x02214C42, 0x02214D43, 0x56010E0D, 0x56010F0C, 0x5401101C, 0x5401111D,
+    0x4801121C, 0x4801131D, 0x3801141C, 0x3801151D, 0x30011622, 0x30011723, 0x24011824, 0x24011925,
+    0x1C011A28, 0x1C011B29, 0x16013A2A, 0x16013B2B, 0x56011E1D, 0x56011F1C, 0x5401201C, 0x5401211D,
+    0x5101221E, 0x5101231F, 0x48012420, 0x48012521, 0x38012622, 0x38012723, 0x34012824, 0x34012925,
+    0x30012A26, 0x30012B27, 0x28012C26, 0x28012D27, 0x24012E28, 0x24012F29, 0x2201302A, 0x2201312B,
+    0x1C01322C, 0x1C01332D, 0x1801342E, 0x1801352F, 0x16013630, 0x16013731, 0x14013832, 0x14013933,
+    0x12013A34, 0x12013B35, 0x11013C36, 0x11013D37, 0x0AC13E38, 0x0AC13F39, 0x09C1403A, 0x09C1413B,
+    0x08A1423C, 0x08A1433D, 0x0521443E, 0x0521453F, 0x04414640, 0x04414741, 0x02A14842, 0x02A14943,
+    0x02214A44, 0x02214B45, 0x01414C46, 0x01414D47, 0x01114E48, 0x01114F49, 0x0085504A, 0x0085514B,
+    0x0049524C, 0x0049534D, 0x0025544E, 0x0025554F, 0x00155650, 0x00155751, 0x00095852, 0x00095953,
+    0x00055A54, 0x00055B55, 0x00015A56, 0x00015B57, 0x56015C5C, 0x56015D5D,
+]
+
+/// Where the decoder is in its data. A context is one byte: state * 2 + likely bit.
+struct Mq { c: u32, a: u32, left: u32, at: u64 }
+
+/// The byte at `i`. Past the end it is 0xFF, which the decoder takes as an end marker.
+@inline
+fn mq_byte(d: [u8], i: u64) -> u32 { if i < d.len() { d[i].to_u32() } else { 0xFF } }
+
+fn mq_start(d: [u8], from: u64) -> Mq {
+    let m = Mq { c: mq_byte(d, from) << 16, a: 0x8000, left: 0, at: from }
+    mq_feed(d, mut m)
+    m.c = m.c << 7
+    m.left -= 7
+    m
+}
+
+fn mq_feed(d: [u8], mut m: Mq) {
+    let next = mq_byte(d, m.at + 1)
+    if mq_byte(d, m.at) == 0xFF {
+        if next > 0x8F { m.c += 0xFF00; m.left = 8 }
+        else { m.at += 1; m.c += next << 9; m.left = 7 }
+    } else { m.at += 1; m.c += next << 8; m.left = 8 }
+}
+
+/// The next bit, decoded with context `i`.
+@inline
+fn mq_bit(d: [u8], mut m: Mq, mut cx: [u8], i: u64) -> u32 {
+    let s = cx[i]
+    let row = STATES[s.to_u64()]
+    let q = row >> 16
+    let bit = (s & 1).to_u32()
+    m.a -= q
+    if (m.c >> 16) >= q {
+        m.c -= q << 16
+        if m.a >= 0x8000 { return bit }
+        if m.a < q { bit = 1 - bit; cx[i] = (row & 0xFF).to_u8() } else { cx[i] = ((row >> 8) & 0xFF).to_u8() }
+    } else {
+        if m.a < q { cx[i] = ((row >> 8) & 0xFF).to_u8() } else { bit = 1 - bit; cx[i] = (row & 0xFF).to_u8() }
+        m.a = q
+    }
+    while m.a < 0x8000 {
+        if m.left == 0 { mq_feed(d, mut m) }
+        m.a = m.a << 1
+        m.c = m.c << 1
+        m.left -= 1
+    }
+    bit
+}
+
+/// A whole number (T.88 annex A). None: the "out of band" mark that ends a list.
+fn mq_int(d: [u8], mut m: Mq, mut cx: [u8]) -> Option<i64> {
+    let prev: u64 = 1
+    let negative = int_bit(d, mut m, mut cx, mut prev) == 1
+    let bits: u64 = 32
+    let sum: i64 = 4436
+    for (n, base) in [(2u64, 0i64), (4, 4), (6, 20), (8, 84), (12, 340)] {
+        if int_bit(d, mut m, mut cx, mut prev) == 0 { bits = n; sum = base; break }
+    }
+    let v: i64 = 0
+    for _ in 0..bits { v = v * 2 + int_bit(d, mut m, mut cx, mut prev).to_i64() }
+    sum += v
+    if !negative { .Some(sum) } else if sum == 0 { .None } else { .Some(0 - sum) }
+}
+
+@inline
+fn int_bit(d: [u8], mut m: Mq, mut cx: [u8], mut prev: u64) -> u32 {
+    let b = mq_bit(d, mut m, mut cx, prev)
+    prev = if prev < 256 { prev * 2 + b.to_u64() } else { ((prev * 2 + b.to_u64()) & 511) | 256 }
+    b
+}

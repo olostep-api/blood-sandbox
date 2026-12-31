@@ -29,7 +29,8 @@ const BLACK_RUNS: [u32; 104] = [
     2483028428, 2550137308, 2617246188, 2684355068,
 ]
 
-priv struct Bits { at: u64, end: u64 }
+/// A place in the data, in bits.
+struct Bits { at: u64, end: u64 }
 
 /// The next 13 bits, zeros past the end.
 priv fn peek(d: [u8], b: Bits) -> u32 {
@@ -74,11 +75,15 @@ priv fn next_change(line: Vec<u64>, a: u64, start: bool, black: bool, w: u64) ->
 
 /// Reads fax data. `k` below 0: Group 4. 0: Group 3 by rows. Above 0: Group 3 mixed. Black is 0.
 pub fn read_fax(d: [u8], k: f64, w: u64, h: u64, align: bool) -> Gray {
+    if w == 0 || w > MAX_SIDE { return Gray { w, h, px: Vec.filled(w * h, 255) } }
+    read_fax_from(d, mut Bits { at: 0, end: d.len() * 8 }, k, w, h, align)
+}
+
+/// The same from `b` on, which moves to the end of what was read.
+fn read_fax_from(d: [u8], mut b: Bits, k: f64, w: u64, h: u64, align: bool) -> Gray {
     let g = Gray { w, h, px: Vec.filled(w * h, 255) }
-    if w == 0 || w > MAX_SIDE { return g }
     let white = spread(WHITE_RUNS)
     let black_t = spread(BLACK_RUNS)
-    let b = Bits { at: 0, end: d.len() * 8 }
     let above: Vec<u64> = []
     for y in 0..h {
         if align { b.at = (b.at + 7) / 8 * 8 }

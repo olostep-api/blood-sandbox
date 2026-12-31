@@ -1,0 +1,133 @@
+/// The Huffman codes of JBIG2 (ITU-T T.88 annex B).
+namespace bpdf
+
+// The fifteen standard tables: first value, length of the code, extra bits, and the kind of the
+// line. 0: value + extra bits. 1: value - extra bits. 2: value + 32 extra bits. 3: end of a list.
+const LINES: [(i64, u32, u32, u32); 184] = [
+    (0i64, 1u32, 4u32, 0u32), (16, 2, 8, 0), (272, 3, 16, 0), (65808, 3, 32, 2), (0, 1, 0, 0), (1, 2, 0, 0), (2, 3, 0, 0), (3, 4, 3, 0),
+    (11, 5, 6, 0), (75, 6, 32, 2), (0, 6, 0, 3), (-256, 8, 8, 0), (0, 1, 0, 0), (1, 2, 0, 0), (2, 3, 0, 0), (3, 4, 3, 0),
+    (11, 5, 6, 0), (-257, 8, 32, 1), (75, 7, 32, 2), (0, 6, 0, 3), (1, 1, 0, 0), (2, 2, 0, 0), (3, 3, 0, 0), (4, 4, 3, 0),
+    (12, 5, 6, 0), (76, 5, 32, 2), (-255, 7, 8, 0), (1, 1, 0, 0), (2, 2, 0, 0), (3, 3, 0, 0), (4, 4, 3, 0), (12, 5, 6, 0),
+    (-256, 7, 32, 1), (76, 6, 32, 2), (-2048, 5, 10, 0), (-1024, 4, 9, 0), (-512, 4, 8, 0), (-256, 4, 7, 0), (-128, 5, 6, 0), (-64, 5, 5, 0),
+    (-32, 4, 5, 0), (0, 2, 7, 0), (128, 3, 7, 0), (256, 3, 8, 0), (512, 4, 9, 0), (1024, 4, 10, 0), (-2049, 6, 32, 1), (2048, 6, 32, 2),
+    (-1024, 4, 9, 0), (-512, 3, 8, 0), (-256, 4, 7, 0), (-128, 5, 6, 0), (-64, 5, 5, 0), (-32, 4, 5, 0), (0, 4, 5, 0), (32, 5, 5, 0),
+    (64, 5, 6, 0), (128, 4, 7, 0), (256, 3, 8, 0), (512, 3, 9, 0), (1024, 3, 10, 0), (-1025, 5, 32, 1), (2048, 5, 32, 2), (-15, 8, 3, 0),
+    (-7, 9, 1, 0), (-5, 8, 1, 0), (-3, 9, 0, 0), (-2, 7, 0, 0), (-1, 4, 0, 0), (0, 2, 1, 0), (2, 5, 0, 0), (3, 6, 0, 0),
+    (4, 3, 4, 0), (20, 6, 1, 0), (22, 4, 4, 0), (38, 4, 5, 0), (70, 5, 6, 0), (134, 5, 7, 0), (262, 6, 7, 0), (390, 7, 8, 0),
+    (646, 6, 10, 0), (-16, 9, 32, 1), (1670, 9, 32, 2), (0, 2, 0, 3), (-31, 8, 4, 0), (-15, 9, 2, 0), (-11, 8, 2, 0), (-7, 9, 1, 0),
+    (-5, 7, 1, 0), (-3, 4, 1, 0), (-1, 3, 1, 0), (1, 3, 1, 0), (3, 5, 1, 0), (5, 6, 1, 0), (7, 3, 5, 0), (39, 6, 2, 0),
+    (43, 4, 5, 0), (75, 4, 6, 0), (139, 5, 7, 0), (267, 5, 8, 0), (523, 6, 8, 0), (779, 7, 9, 0), (1291, 6, 11, 0), (-32, 9, 32, 1),
+    (3339, 9, 32, 2), (0, 2, 0, 3), (-21, 7, 4, 0), (-5, 8, 0, 0), (-4, 7, 0, 0), (-3, 5, 0, 0), (-2, 2, 2, 0), (2, 5, 0, 0),
+    (3, 6, 0, 0), (4, 7, 0, 0), (5, 8, 0, 0), (6, 2, 6, 0), (70, 5, 5, 0), (102, 6, 5, 0), (134, 6, 6, 0), (198, 6, 7, 0),
+    (326, 6, 8, 0), (582, 6, 9, 0), (1094, 6, 10, 0), (2118, 7, 11, 0), (-22, 8, 32, 1), (4166, 8, 32, 2), (0, 2, 0, 3), (1, 1, 0, 0),
+    (2, 2, 1, 0), (4, 4, 0, 0), (5, 4, 1, 0), (7, 5, 1, 0), (9, 5, 2, 0), (13, 6, 2, 0), (17, 7, 2, 0), (21, 7, 3, 0),
+    (29, 7, 4, 0), (45, 7, 5, 0), (77, 7, 6, 0), (141, 7, 32, 2), (1, 1, 0, 0), (2, 2, 0, 0), (3, 3, 1, 0), (5, 5, 0, 0),
+    (6, 5, 1, 0), (8, 6, 1, 0), (10, 7, 0, 0), (11, 7, 1, 0), (13, 7, 2, 0), (17, 7, 3, 0), (25, 7, 4, 0), (41, 8, 5, 0),
+    (73, 8, 32, 2), (1, 1, 0, 0), (2, 3, 0, 0), (3, 4, 0, 0), (4, 5, 0, 0), (5, 4, 1, 0), (7, 3, 3, 0), (15, 6, 1, 0),
+    (17, 6, 2, 0), (21, 6, 3, 0), (29, 6, 4, 0), (45, 6, 5, 0), (77, 7, 6, 0), (141, 7, 32, 2), (-2, 3, 0, 0), (-1, 3, 0, 0),
+    (0, 1, 0, 0), (1, 3, 0, 0), (2, 3, 0, 0), (-24, 7, 4, 0), (-8, 6, 2, 0), (-4, 5, 1, 0), (-2, 4, 0, 0), (-1, 3, 0, 0),
+    (0, 1, 0, 0), (1, 3, 0, 0), (2, 4, 0, 0), (3, 5, 1, 0), (5, 6, 2, 0), (9, 7, 4, 0), (-25, 7, 32, 1), (25, 7, 32, 2),
+]
+const TABLE_STARTS: [u64; 16] = [0, 4, 11, 20, 26, 34, 48, 63, 84, 106, 127, 140, 153, 166, 171, 184]
+
+/// `first`, `count` and `start` are by length of code; `order` holds the lines sorted by code.
+struct Huffman { first: Vec<u64>, count: Vec<u64>, start: Vec<u64>, order: Vec<u64>, lines: Vec<(i64, u32, u32, u32)> }
+
+/// Codes are given out by length, then by place in the list. Length 0: never used.
+fn huffman_of(move lines: Vec<(i64, u32, u32, u32)>) -> Huffman {
+    let count: Vec<u64> = Vec.filled(64, 0)
+    for l in lines { if l.1 > 0 { count[l.1.to_u64() & 63] += 1 } }
+    let first: Vec<u64> = Vec.filled(64, 0)
+    let start: Vec<u64> = Vec.filled(64, 0)
+    for n in 1..34u64 {
+        first[n] = (first[n - 1] + count[n - 1]) * 2
+        start[n] = start[n - 1] + count[n - 1]
+    }
+    let next = start.clone()
+    let order: Vec<u64> = Vec.filled(lines.len(), 0)
+    for i in 0..lines.len() {
+        let n = lines[i].1.to_u64() & 63
+        if n > 0 { order[next[n]] = i; next[n] += 1 }
+    }
+    Huffman { first: move first, count: move count, start: move start, order: move order, lines }
+}
+
+/// Standard table `n`, from 1 to 15.
+fn standard_table(n: u64) -> Huffman {
+    let lines: Vec<(i64, u32, u32, u32)> = []
+    for i in TABLE_STARTS[n - 1]..TABLE_STARTS[n] { lines.push(LINES[i]) }
+    huffman_of(move lines)
+}
+
+/// The next `n` bits as a number, zeros past the end.
+fn take_bits(d: [u8], mut b: Bits, n: u32) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        let i = b.at / 8
+        v = v * 2 + (if i < d.len() { ((d[i].to_u32() >> (7 - (b.at % 8).to_u32())) & 1).to_u64() } else { 0 })
+        b.at += 1
+    }
+    v
+}
+
+/// The line whose code comes next. None: no such code.
+fn huffman_line(d: [u8], mut b: Bits, t: Huffman) -> Option<u64> {
+    let code: u64 = 0
+    for n in 1..33u64 {
+        code = code * 2 + take_bits(d, mut b, 1)
+        if t.count[n] > 0 && code >= t.first[n] && code - t.first[n] < t.count[n] { return .Some(t.order[t.start[n] + code - t.first[n]]) }
+    }
+    .None
+}
+
+/// The next number. None: the end of a list, or a code that doesn't exist.
+fn huffman_int(d: [u8], mut b: Bits, t: Huffman) -> Option<i64> {
+    let l = t.lines[huffman_line(d, mut b, t)?]
+    if l.3 == 3 { return .None }
+    let extra = take_bits(d, mut b, l.2).to_i64()
+    .Some(if l.3 == 1 { l.0 - extra } else { l.0 + extra })
+}
+
+/// A table that comes with the file (B.2). `d` is the data of its segment.
+fn read_table(d: [u8]) -> Option<Huffman> {
+    if d.len() < 9 { return .None }
+    let flags = d[0].to_u32()
+    let low = signed32(d, 1)
+    let high = signed32(d, 5)
+    let b = Bits { at: 72, end: d.len() * 8 }
+    let lines: Vec<(i64, u32, u32, u32)> = []
+    let at = low
+    while at < high {
+        let len = take_bits(d, mut b, ((flags >> 1) & 7) + 1).to_u32()
+        let extra = take_bits(d, mut b, ((flags >> 4) & 7) + 1).to_u32()
+        if b.at > b.end || extra > 32 || len > 32 { return .None }
+        lines.push((at, len, extra, 0))
+        at += (1u64 << extra).to_i64()
+    }
+    let below = take_bits(d, mut b, ((flags >> 1) & 7) + 1).to_u32()
+    let above = take_bits(d, mut b, ((flags >> 1) & 7) + 1).to_u32()
+    let end = if (flags & 1) == 1 { take_bits(d, mut b, ((flags >> 1) & 7) + 1).to_u32() } else { 0 }
+    if below > 32 || above > 32 || end > 32 { return .None }
+    lines.push((low - 1, below, 32, 1))
+    lines.push((at, above, 32, 2))
+    lines.push((0, end, 0, 3))
+    .Some(huffman_of(move lines))
+}
+
+fn number32(d: [u8], i: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..4 { v = v * 256 + (if i + k < d.len() { d[i + k].to_u64() } else { 0 }) }
+    v
+}
+
+fn number16(d: [u8], i: u64) -> u32 { ((if i < d.len() { d[i].to_u32() } else { 0 }) << 8) | (if i + 1 < d.len() { d[i + 1].to_u32() } else { 0 }) }
+
+fn signed32(d: [u8], i: u64) -> i64 {
+    let v = number32(d, i).to_i64()
+    if v >= 2147483648 { v - 4294967296 } else { v }
+}
+
+fn signed8(d: [u8], i: u64) -> i64 {
+    let v: i64 = if i < d.len() { d[i].to_i64() } else { 0 }
+    if v >= 128 { v - 256 } else { v }
+}

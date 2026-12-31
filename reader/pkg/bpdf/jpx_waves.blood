@@ -1,0 +1,130 @@
+/// The wavelets of JPEG 2000 (ITU-T T.800 annex F), put back together level by level.
+namespace bpdf
+
+/// How a line of `n` samples splits: samples at even places are smooth, at odd places detail.
+priv fn smooth_of(from: u64, to: u64) -> u64 { (to + 1) / 2 - (from + 1) / 2 }
+
+/// The two detail neighbours of smooth sample `k`, or the smooth ones of detail sample `k`, as
+/// places among the `n` of the other kind. At the ends a neighbour stands in for a missing one.
+@inline
+priv fn beside(k: u64, first: bool, n: u64) -> (u64, u64) {
+    // `first`: this kind has the first place of the line.
+    let a = if first { if k == 0 { 0 } else { k - 1 } } else { k }
+    let b = if first { k } else { k + 1 }
+    (std.num.min(a, n - 1), std.num.min(b, n - 1))
+}
+
+/// row += c * (one + two), for rows of `w` floats in `a`.
+priv fn lift(mut a: [f32], row: u64, one: u64, two: u64, w: u64, c: f32) {
+    let m = std.simd.f32x8.splat(c)
+    let x: u64 = 0
+    while x + 8 <= w {
+        let s = std.simd.f32x8.load_slice(a, one + x) + std.simd.f32x8.load_slice(a, two + x)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(s, m, std.simd.f32x8.load_slice(a, row + x)), mut a, row + x)
+        x += 8
+    }
+    while x < w { a[row + x] += c * (a[one + x] + a[two + x]); x += 1 }
+}
+
+// The four steps back of the 9/7 wavelet: whether the smooth samples change, and by how much.
+const STEPS: [(bool, f32); 4] = [(true, -0.443506852f32), (false, -0.882911076f32), (true, 0.052980119f32), (false, 1.586134342f32)]
+const SMOOTH_SCALE: f32 = 1.230174105f32
+const DETAIL_SCALE: f32 = 1.625732422f32
+
+/// One level of the 9/7 wavelet. The area x0..x1 by y0..y1 lies at the start of `a`, whose rows are
+/// `row` long: smooth columns left, detail right, smooth rows on top. `b` has room for the area.
+fn join_smooth(mut a: [f32], mut b: [f32], row: u64, x0: u64, x1: u64, y0: u64, y1: u64) {
+    let w = x1 - x0
+    let h = y1 - y0
+    let sw = smooth_of(x0, x1)
+    let first = x0 % 2 == 0
+    for y in 0..h {
+        let at = y * row
+        if w == 1 { if !first { a[at] = a[at] * 0.5f32 }; continue }
+        for x in 0..sw { a[at + x] = a[at + x] * SMOOTH_SCALE }
+        for x in sw..w { a[at + x] = a[at + x] * DETAIL_SCALE }
+        for (smooth, c) in STEPS { lift_line(mut a[at..(at + w)], sw, first, smooth, c) }
+        weave(mut a[at..(at + w)], mut b, sw, first)
+    }
+    let sh = smooth_of(y0, y1)
+    let top = y0 % 2 == 0
+    if h == 1 { if !top { for x in 0..w { a[x] = a[x] * 0.5f32 } }; return }
+    for y in 0..h { let c = if y < sh { SMOOTH_SCALE } else { DETAIL_SCALE }; for x in 0..w { a[y * row + x] = a[y * row + x] * c } }
+    for (smooth, c) in STEPS {
+        for k in 0..(if smooth { sh } else { h - sh }) {
+            let (p, q) = beside(k, smooth == top, if smooth { h - sh } else { sh })
+            if smooth { lift(mut a, k * row, (sh + p) * row, (sh + q) * row, w, c) } else { lift(mut a, (sh + k) * row, p * row, q * row, w, c) }
+        }
+    }
+    for y in 0..h { let _ = std.slice.copy_from(mut b[(y * w)..(y * w + w)], a[(y * row)..(y * row + w)]) }
+    for k in 0..sh { let y = k * 2 + (if top { 0 } else { 1 }); let _ = std.slice.copy_from(mut a[(y * row)..(y * row + w)], b[(k * w)..(k * w + w)]) }
+    for k in 0..(h - sh) { let y = k * 2 + (if top { 1 } else { 0 }); let _ = std.slice.copy_from(mut a[(y * row)..(y * row + w)], b[((sh + k) * w)..((sh + k) * w + w)]) }
+}
+
+/// One step along a line that holds its smooth samples first.
+priv fn lift_line(mut a: [f32], sn: u64, first: bool, smooth: bool, c: f32) {
+    let dn = a.len() - sn
+    let (n, other, to, from) = if smooth { (sn, dn, 0u64, sn) } else { (dn, sn, sn, 0u64) }
+    if n == 0 || other == 0 { return }
+    let shift: u64 = if smooth == first { 1 } else { 0 }
+    // Sample k lies between k - shift and k - shift + 1 of the other kind.
+    let k: u64 = 0
+    while k < n && (k < shift || k + 1 - shift >= other) {
+        let (p, q) = beside(k, shift == 1, other)
+        a[to + k] += c * (a[from + p] + a[from + q])
+        k += 1
+    }
+    let m = std.simd.f32x8.splat(c)
+    while k + 8 <= n && k + 9 - shift <= other {
+        let s = std.simd.f32x8.load_slice(a, from + k - shift) + std.simd.f32x8.load_slice(a, from + k + 1 - shift)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(s, m, std.simd.f32x8.load_slice(a, to + k)), mut a, to + k)
+        k += 8
+    }
+    while k < n {
+        let (p, q) = beside(k, shift == 1, other)
+        a[to + k] += c * (a[from + p] + a[from + q])
+        k += 1
+    }
+}
+
+/// Puts smooth and detail samples in turn.
+priv fn weave(mut a: [f32], mut b: [f32], sn: u64, first: bool) {
+    let w = a.len()
+    let _ = std.slice.copy_from(mut b[0..w], a[0..w])
+    let s: u64 = if first { 0 } else { 1 }
+    for k in 0..sn { a[k * 2 + s] = b[k] }
+    for k in 0..(w - sn) { a[k * 2 + 1 - s] = b[sn + k] }
+}
+
+/// The same for the 5/3 wavelet, which gives whole numbers back exactly.
+fn join_exact(mut a: [i32], mut b: [i32], row: u64, x0: u64, x1: u64, y0: u64, y1: u64) {
+    let w = x1 - x0
+    let h = y1 - y0
+    let sw = smooth_of(x0, x1)
+    let left = x0 % 2 == 0
+    for y in 0..h {
+        let at = y * row
+        if w == 1 { if !left { a[at] = a[at] >> 1 }; continue }
+        for k in 0..sw { let (p, q) = beside(k, left, w - sw); a[at + k] -= (a[at + sw + p] + a[at + sw + q] + 2) >> 2 }
+        for k in 0..(w - sw) { let (p, q) = beside(k, !left, sw); a[at + sw + k] += (a[at + p] + a[at + q]) >> 1 }
+        let s: u64 = if left { 0 } else { 1 }
+        for x in 0..w { b[x] = a[at + x] }
+        for k in 0..sw { a[at + k * 2 + s] = b[k] }
+        for k in 0..(w - sw) { a[at + k * 2 + 1 - s] = b[sw + k] }
+    }
+    let sh = smooth_of(y0, y1)
+    let top = y0 % 2 == 0
+    if h == 1 { if !top { for x in 0..w { a[x] = a[x] >> 1 } }; return }
+    for k in 0..sh {
+        let (p, q) = beside(k, top, h - sh)
+        for x in 0..w { a[k * row + x] -= (a[(sh + p) * row + x] + a[(sh + q) * row + x] + 2) >> 2 }
+    }
+    for k in 0..(h - sh) {
+        let (p, q) = beside(k, !top, sh)
+        for x in 0..w { a[(sh + k) * row + x] += (a[p * row + x] + a[q * row + x]) >> 1 }
+    }
+    for y in 0..h { for x in 0..w { b[y * w + x] = a[y * row + x] } }
+    let s: u64 = if top { 0 } else { 1 }
+    for k in 0..sh { for x in 0..w { a[(k * 2 + s) * row + x] = b[k * w + x] } }
+    for k in 0..(h - sh) { for x in 0..w { a[(k * 2 + 1 - s) * row + x] = b[(sh + k) * w + x] } }
+}

@@ -93,9 +93,9 @@ pub fn stream_bytes(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<u8> fail
             _ => {},
         }
     }
-    // A picture's own coding stays: what is asked for is the JPEG itself.
+    // A picture's own coding stays: what is asked for is the JPEG or JBIG2 data itself.
     let ours = false
-    if names.len() > 0 && (names[names.len() - 1] == "DCTDecode" || names[names.len() - 1] == "DCT") {
+    if names.len() > 0 && (names[names.len() - 1] == "DCTDecode" || names[names.len() - 1] == "DCT" || names[names.len() - 1] == "JBIG2Decode" || names[names.len() - 1] == "JPXDecode") {
         names.truncate(names.len() - 1)
         ours = true
     }

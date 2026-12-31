@@ -101,8 +101,37 @@ priv fn string_bytes(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> Vec<u8> {
     out
 }
 
-/// The picture as grey pixels. None: a kind of picture that isn't read yet, or a broken one.
+/// The stream that says where a picture is see-through, and whether its black is what shows.
+priv fn mask_of(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<(pdf.ObjId, bool)> {
+    for (key, black_shows) in [("SMask", false), ("Mask", true)] {
+        if entry(data, mut doc, id, key) is .Some(m) { if pdf.arena_get(doc.arena, m) is .Stream { .. } { return .Some((m, black_shows)) } }
+    }
+    .None
+}
+
+/// The picture as grey pixels on white paper. None: a kind of picture that isn't read yet, or a broken one.
 pub fn load_picture(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<Gray> {
+    let g = whole_picture(data, mut doc, id)?
+    let .Some((m, black_shows)) = mask_of(data, mut doc, id) else { return .Some(g) }
+    // Many scanners store the ink as a plain colour seen through a sharp mask of the letters.
+    let mask = whole_picture(data, mut doc, m)?
+    let w = std.num.max(g.w, mask.w)
+    let h = std.num.max(g.h, mask.h)
+    let px: Vec<u8> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let from = y * g.h / h * g.w
+        let from_mask = y * mask.h / h * mask.w
+        for x in 0..w {
+            let shows = mask.px[from_mask + x * mask.w / w].to_u32()
+            if black_shows { shows = 255 - shows }
+            px.push((255 - (255 - g.px[from + x * g.w / w].to_u32()) * shows / 255).to_u8())
+        }
+    }
+    .Some(Gray { w, h, px: move px })
+}
+
+/// The picture without its mask.
+fn whole_picture(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<Gray> {
     let w = entry_num(data, mut doc, id, "Width", 0.0).to_u64()
     let h = entry_num(data, mut doc, id, "Height", 0.0).to_u64()
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE { return .None }
@@ -134,7 +163,19 @@ pub fn load_picture(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<Gray>
         if flip { for i in 0..g.px.len() { g.px[i] = 255 - g.px[i] } }
         return .Some(g)
     }
-    if filter == "JPXDecode" || filter == "JBIG2Decode" { return .None }
+    if filter == "JBIG2Decode" {
+        let shared: Vec<u8> = if filter_setting(data, mut doc, id, "JBIG2Globals") is .Some(s) { stream_bytes(data, mut doc, s) catch { _ => [] } } else { [] }
+        let d = stream_bytes(data, mut doc, id) catch { _ => return .None }
+        let g = read_jbig2(shared, d, w, h)?
+        if flip { for i in 0..g.px.len() { g.px[i] = 255 - g.px[i] } }
+        return .Some(g)
+    }
+    if filter == "JPXDecode" {
+        let given = entry(data, mut doc, id, "ColorSpace")
+        let (n, greys): (u64, Vec<u8>) = if given is .Some(_) { colour_space(data, mut doc, given, 0) } else { (0, []) }
+        let d = stream_bytes(data, mut doc, id) catch { _ => return .None }
+        return read_jpx(d, n, greys)
+    }
     let bits = if mask { 1 } else { entry_num(data, mut doc, id, "BitsPerComponent", 8.0).to_u64() }
     if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 { return .None }
     let space: Option<pdf.ObjId> = if mask { .None } else { entry(data, mut doc, id, "ColorSpace") }
@@ -182,9 +223,13 @@ priv fn raw_stream(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> [u8] {
 pub fn pixels_of(data: [u8], mut doc: pdf.Doc, pictures: Vec<Picture>) -> u64 {
     let sum: u64 = 0
     for p in pictures {
-        let w = entry_num(data, mut doc, p.id, "Width", 0.0).to_u64()
-        let h = entry_num(data, mut doc, p.id, "Height", 0.0).to_u64()
-        if w <= MAX_SIDE && h <= MAX_SIDE { sum += w * h }
+        let all: Vec<pdf.ObjId> = [p.id]
+        if mask_of(data, mut doc, p.id) is .Some(m) { all.push(m.0) }
+        for id in all {
+            let w = entry_num(data, mut doc, id, "Width", 0.0).to_u64()
+            let h = entry_num(data, mut doc, id, "Height", 0.0).to_u64()
+            if w <= MAX_SIDE && h <= MAX_SIDE { sum += w * h }
+        }
     }
     sum
 }
