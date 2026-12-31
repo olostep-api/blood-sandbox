@@ -144,7 +144,10 @@ def asset_render():
             return runner(['__render', 'sh', '-ec', 'cat >/dev/null'], **kwargs)
 
         with patch.dict(scope, runner=stalled, RENDER_WATCHDOG=0.6):
-            assert scope['dispatch'](['crawl', url], {})[:2] == (124, 'timeout')
+            # A hung start page is a VM failure. Crawl retries it, then fails the command.
+            status, phase, _, err = scope['dispatch'](['crawl', url], {})
+            assert (status, phase) == (125, 'fetch'), (status, phase, err)
+            assert b'browser VM failed 3 times on this page' in err, err
         requests.clear()
         result = {}
         status, _, out, err = scope['dispatch'](['map', url, '--allow-all-hosts'], result)
