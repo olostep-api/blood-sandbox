@@ -7,8 +7,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path('images').resolve()))
 sys.path.insert(0, str(Path('pkg/firecracker').resolve()))
+sys.path.insert(0, str(Path('packaging').resolve()))
 import languages
 import launch
+import manage
 
 
 class PackTest(unittest.TestCase):
@@ -22,6 +24,9 @@ class PackTest(unittest.TestCase):
             for name, _, _ in assets:
                 if name.startswith(('blood-browser-', 'python', 'libpython', 'bash_', 'node-')):
                     self.assertNotIn(languages.owner(name), default)
+        # The installer has no pdf pack yet, so 'all' must keep matching it.
+        self.assertEqual(languages.selection('all'), manage.PACKS)
+        self.assertEqual(languages.selection('all,pdf'), (*manage.PACKS, 'pdf'))
         for value in ('', 'all,browser', 'base', '../node', 'blood,,python'):
             with self.assertRaises(ValueError):
                 languages.selection(value)
@@ -31,10 +36,10 @@ class PackTest(unittest.TestCase):
             profile = Path(tmp) / 'profile'
             profile.write_text('\n'.join(languages.PACKS))
             self.assertEqual(launch.disks('0'), [])
-            for bits in range(1, 32):
+            for bits in range(1, 64):
                 expected = [p for i, p in enumerate(languages.PACKS[1:]) if bits & (1 << i)]
                 self.assertEqual(launch.disks(str(bits)), ['base', *expected])
-            for bad in ('', '-1', '32', '01', '1\n', 'base', '1/../../x'):
+            for bad in ('', '-1', '64', '01', '1\n', 'base', '1/../../x'):
                 with self.assertRaises(ValueError):
                     launch.disks(bad)
             profile.write_text('base\nblood\n')

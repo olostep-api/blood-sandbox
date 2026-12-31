@@ -1,0 +1,168 @@
+/// Rebuilds the index of a damaged PDF: finds every object by its `7 0 obj` heading and writes a
+/// new table for them after the original bytes.
+namespace bpdf
+
+@derive(Copy)
+struct Found { num: u64, gen: u64, at: u64 }
+
+fn find_from(d: [u8], word: [u8], from: u64) -> Option<u64> {
+    let i = from
+    let n = word.len()
+    while i + n <= d.len() {
+        i = std.bytes.find_byte(d, i, d.len(), word[0])
+        if i + n > d.len() { return .None }
+        if d[i..(i + n)].eq(word) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The digits that end just before `end`, as a number and where they start.
+fn number_before(d: [u8], end: u64) -> Option<(u64, u64)> {
+    let a = end
+    while a > 0 && end - a < 10 && is_digit(d[a - 1]) { a -= 1 }
+    if a == end { return .None }
+    let v: u64 = 0
+    for i in a..end { v = v * 10 + (d[i] - '0').to_u64() }
+    .Some((v, a))
+}
+
+fn find_objects(d: [u8]) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let i: u64 = 0
+    while find_from(d, "obj", i) is .Some(at) {
+        i = at + 3
+        let e = at
+        while e > 0 && is_space(d[e - 1]) { e -= 1 }
+        let .Some((gen, g0)) = number_before(d, e) else { continue }
+        let f = g0
+        while f > 0 && is_space(d[f - 1]) { f -= 1 }
+        if f == g0 { continue }
+        let .Some((num, n0)) = number_before(d, f) else { continue }
+        if num < 2_000_000 && gen < 65536 { out.push(Found { num, gen, at: n0 }) }
+    }
+    out
+}
+
+fn push_padded(mut out: Vec<u8>, v: u64, width: u64) {
+    let div: u64 = 1
+    for _ in 1..width { div = div * 10 }
+    while div > 0 {
+        out.push('0' + ((v / div) % 10).to_u8())
+        div = div / 10
+    }
+}
+
+fn push_number(mut out: Vec<u8>, v: u64) {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(v)
+    out.push_bytes(b.view_of())
+}
+
+/// Ends `out` with a table of `objs`; later entries replace earlier ones with the same number.
+fn write_index(mut out: Vec<u8>, objs: Vec<Found>, root: u64) {
+    let last: Map<u64, u64> = Map.new()
+    let top: u64 = 0
+    for i in 0..objs.len() {
+        last.insert(objs[i].num, i)
+        if objs[i].num > top { top = objs[i].num }
+    }
+    out.push('\n')
+    let start = out.len()
+    out.push_bytes("xref\n0 1\n0000000000 65535 f \n")
+    let root_gen: u64 = 0
+    for i in 0..objs.len() {
+        let o = objs[i]
+        if (last.get_cloned(o.num) ?? 0) != i || o.num == 0 { continue }
+        if o.num == root { root_gen = o.gen }
+        push_number(mut out, o.num)
+        out.push_bytes(" 1\n")
+        push_padded(mut out, o.at, 10)
+        out.push(' ')
+        push_padded(mut out, o.gen, 5)
+        out.push_bytes(" n \n")
+    }
+    out.push_bytes("trailer\n<< /Size ")
+    push_number(mut out, top + 1)
+    out.push_bytes(" /Root ")
+    push_number(mut out, root)
+    out.push(' ')
+    push_number(mut out, root_gen)
+    out.push_bytes(" R >>\nstartxref\n")
+    push_number(mut out, start)
+    out.push_bytes("\n%%EOF\n")
+}
+
+/// The object number of the catalog: the last `/Root 5 0 R`, or the object that says it's one.
+fn find_root(d: [u8], objs: Vec<Found>) -> u64 {
+    let root: u64 = 0
+    let i: u64 = 0
+    while find_from(d, "/Root", i) is .Some(at) {
+        i = at + 5
+        let s = Scanner.new()
+        s.pos = i
+        if next_tok(d, mut s) is .Num(v) { for o in objs { if o.num == v.to_u64() { root = o.num } } }
+    }
+    if root != 0 { return root }
+    i = 0
+    while find_from(d, "/Catalog", i) is .Some(at) {
+        i = at + 8
+        for o in objs { if o.at < at { root = o.num } }
+    }
+    root
+}
+
+/// The file with a new index, or nothing if there's no document to find in it.
+pub fn repaired(d: [u8]) -> Option<Vec<u8>> {
+    if find_from(d, "/Encrypt", 0) is .Some(_) { return .None }
+    let objs = find_objects(d)
+    if objs.len() == 0 { return .None }
+    let out: Vec<u8> = []
+    if !d.starts_with("%PDF-") { out.push_bytes("%PDF-1.7\n") }
+    let moved = out.len()
+    out.push_bytes(d)
+    for i in 0..objs.len() { objs[i].at += moved }
+    if find_from(d, "/ObjStm", 0) is .Some(_) {
+        // Objects packed inside streams get written out as ordinary ones.
+        let first = out.clone()
+        write_index(mut first, objs, objs[0].num)
+        let packed: Vec<Found> = []
+        let extra: Vec<u8> = []
+        unpack(first.view_of(), objs, out.len(), mut packed, mut extra)
+        let plain: Map<u64, bool> = Map.new()
+        for o in objs { plain.insert(o.num, true) }
+        for p in packed { if !plain.contains(p.num) { objs.push(p) } }
+        out.push_bytes(extra.view_of())
+    }
+    let root = find_root(out.view_of(), objs)
+    if root == 0 { return .None }
+    write_index(mut out, objs, root)
+    .Some(out)
+}
+
+fn unpack(d: [u8], objs: Vec<Found>, base: u64, mut packed: Vec<Found>, mut extra: Vec<u8>) {
+    let doc = pdf.parse_doc(d) catch { _ => return }
+    for o in objs {
+        let id = pdf.get_obj(d, mut doc, o.num.to_u32()) catch { _ => continue }
+        if !(pdf.arena_get(doc.arena, id) is .Stream { .. }) { continue }
+        if !entry_is(d, mut doc, id, "Type", "ObjStm") { continue }
+        let count = entry_num(d, mut doc, id, "N", 0.0).to_u64()
+        let first = entry_num(d, mut doc, id, "First", 0.0).to_u64()
+        let bytes = stream_bytes(d, mut doc, id) catch { _ => continue }
+        let body = bytes.view_of()
+        let s = Scanner.new()
+        let nums: Vec<u64> = []
+        for _ in 0..(count * 2) { if next_tok(body, mut s) is .Num(v) { nums.push(v.to_u64()) } else { break } }
+        for k in 0..(nums.len() / 2) {
+            let a = first + nums[2 * k + 1]
+            let b = if 2 * k + 3 < nums.len() { first + nums[2 * k + 3] } else { body.len() }
+            if a >= b || b > body.len() { continue }
+            extra.push('\n')
+            packed.push(Found { num: nums[2 * k], gen: 0, at: base + extra.len() })
+            push_number(mut extra, nums[2 * k])
+            extra.push_bytes(" 0 obj\n")
+            extra.push_bytes(body[a..b])
+            extra.push_bytes("\nendobj\n")
+        }
+    }
+}

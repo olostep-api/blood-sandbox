@@ -1,0 +1,322 @@
+namespace bloodonnx
+
+pub struct NamedInit {
+    pub name: str,
+    pub tensor: Tensor,
+}
+
+pub struct CompiledModel {
+    pub opset: i64,
+    pub inputs: Vec<str>,
+    pub outputs: Vec<str>,
+    pub nodes: Vec<Node>,
+    pub weights: Map<str, Tensor>,
+    /// For every step, the results no later step needs.
+    pub done: Vec<Vec<str>>,
+}
+
+fn empty_tensor() -> Tensor {
+    Tensor { dtype: .F32, shape: Vec.new(), f: Vec.new(), i: Vec.new() }
+}
+
+fn resolve_alias(alias: Map<str, str>, name: str) -> str {
+    let cur = name.clone()
+    let n = 0u64
+    while n < 1024u64 {
+        match alias.lookup(cur) {
+            .Some(a) => { cur = a.clone(); n += 1u64 },
+            .None => { return cur },
+        }
+    }
+    cur
+}
+
+fn clone_node_attrs(attrs: [Attr]) -> Vec<Attr> {
+    let out: Vec<Attr> = Vec.with_capacity(attrs.len())
+    for a in attrs { out.push(a.clone()) }
+    out
+}
+
+/// Parse and optimise a model into an executable plan. Identity nodes become
+/// aliases; every consumer and graph output is rewritten to the real producer.
+fn last_uses(nodes: Vec<Node>, outputs: Vec<str>) -> Vec<Vec<str>> {
+    let last: Map<str, u64> = Map.new()
+    for k in 0..nodes.len() { for name in nodes[k].inputs { last.insert(name.clone(), k) } }
+    for name in outputs { last.insert(name.clone(), nodes.len()) }
+    let out: Vec<Vec<str>> = []
+    for _ in 0..(nodes.len() + 1) { out.push([]) }
+    last.for_each { name, k => out[k].push(name.clone()) }
+    out
+}
+
+pub fn compile(model: Model) -> CompiledModel {
+    let g = model.graph
+    let alias: Map<str, str> = Map.new()
+    let nodes: Vec<Node> = Vec.with_capacity(g.nodes.len())
+    for n in g.nodes {
+        let node = Node { op: n.op.clone(), name: n.name.clone(), inputs: Vec.with_capacity(n.inputs.len()), outputs: Vec.with_capacity(n.outputs.len()), attrs: clone_node_attrs(n.attrs.view_of()) }
+        for inp in n.inputs {
+            if inp.is_empty() { node.inputs.push("".clone()) }
+            else { node.inputs.push(resolve_alias(alias, inp)) }
+        }
+        for out in n.outputs { node.outputs.push(out.clone()) }
+        if node.op == "Identity" && node.outputs.len() == 1u64 && node.inputs.len() == 1u64 {
+            alias.insert(node.outputs[0u64].clone(), node.inputs[0u64].clone())
+        } else {
+            nodes.push(node)
+        }
+    }
+    let inputs: Vec<str> = Vec.with_capacity(g.inputs.len())
+    for vi in g.inputs { inputs.push(vi.name.clone()) }
+    let outputs: Vec<str> = Vec.with_capacity(g.outputs.len())
+    for vi in g.outputs { outputs.push(resolve_alias(alias, vi.name)) }
+    let inits: Vec<NamedInit> = Vec.with_capacity(g.inits.len())
+    for init in g.inits {
+        let t = if init.dtype == 1i32 {
+            let f = Vec.with_capacity(init.f.len())
+            for v in init.f { f.push(v) }
+            Tensor { dtype: .F32, shape: init.dims.clone(), f, i: Vec.new() }
+        } else {
+            let iv = Vec.with_capacity(init.i.len())
+            for v in init.i { iv.push(v) }
+            Tensor { dtype: .I64, shape: init.dims.clone(), f: Vec.new(), i: iv }
+        }
+        inits.push(NamedInit { name: init.name.clone(), tensor: t })
+    }
+    let (opt_nodes, opt_inits, opt_outputs) = optimize_graph(nodes, inits, outputs)
+    let weights: Map<str, Tensor> = Map.new()
+    for init in opt_inits { weights.insert(init.name.clone(), init.tensor.clone()) }
+    let done = last_uses(opt_nodes, opt_outputs)
+    CompiledModel { opset: model.opset, inputs, outputs: opt_outputs, nodes: opt_nodes, weights, done }
+}
+
+fn ints2(node: Node, name: str, d0: u64, d1: u64) -> (u64, u64) {
+    match node.ints_attr(name) {
+        .Some(v) => {
+            if v.len() >= 2u64 { (v[0u64].to_u64(), v[1u64].to_u64()) } else { (d0, d1) }
+        },
+        .None => (d0, d1),
+    }
+}
+
+fn pads4(node: Node, name: str) -> (i64, i64, i64, i64) {
+    match node.ints_attr(name) {
+        .Some(v) => {
+            if v.len() >= 4u64 { (v[0u64], v[2u64], v[1u64], v[3u64]) } else { (0i64, 0i64, 0i64, 0i64) }
+        },
+        .None => (0i64, 0i64, 0i64, 0i64),
+    }
+}
+
+pub fn conv_spec(node: Node) -> ConvSpec {
+    let (sh, sw) = ints2(node, "strides", 1u64, 1u64)
+    let (dh, dw) = ints2(node, "dilations", 1u64, 1u64)
+    let (pt, pb, pl, pr) = pads4(node, "pads")
+    let (oph, opw) = ints2(node, "output_padding", 0u64, 0u64)
+    ConvSpec {
+        sh, sw, pt, pb, pl, pr, dh, dw,
+        group: node.int_attr("group", 1i64).to_u64(),
+        opad_h: oph, opad_w: opw,
+    }
+}
+
+fn pool_spec(node: Node) -> PoolSpec fails { RunError } {
+    let (kh, kw) = match node.ints_attr("kernel_shape") {
+        .Some(v) => {
+            if v.len() < 2u64 { fail rerr("pool kernel_shape needs 2 dims") }
+            (v[0u64].to_u64(), v[1u64].to_u64())
+        },
+        .None => fail rerr("pool needs kernel_shape"),
+    }
+    let (sh, sw) = ints2(node, "strides", 1u64, 1u64)
+    let (pt, pb, pl, pr) = pads4(node, "pads")
+    PoolSpec {
+        kh, kw, sh, sw, pt, pb, pl, pr,
+        include_pad: node.int_attr("count_include_pad", 0i64) != 0i64,
+        ceil_mode: node.int_attr("ceil_mode", 0i64) != 0i64,
+    }
+}
+
+fn exec_node(node: Node, values: Values) -> Tensor fails { RunError } {
+    let op = node.op
+    if op == "Conv" || op == "ConvTranspose" {
+        let x = get_any(values, node.inputs[0u64])?
+        let w = get_any(values, node.inputs[1u64])?
+        let no_bias = empty_tensor()
+        let bias: view Tensor = if node.inputs.len() > 2u64 && !node.inputs[2u64].is_empty() { get_any(values, node.inputs[2u64])? } else { no_bias }
+        let r = if op == "Conv" { conv_f32(x, w, bias, conv_spec(node))? } else { conv_transpose_f32(x, w, bias, conv_spec(node))? }
+        return apply_epilogue(move r, node.float_attr("_epi_ps", 1.0f32), node.float_attr("_epi_pb", 0.0f32), node.int_attr("_epi_act", 0i64), node.float_attr("_epi_qs", 1.0f32), node.float_attr("_epi_qb", 0.0f32))
+    }
+    if op == "BatchNormalization" {
+        let x = get_any(values, node.inputs[0u64])?
+        let sc = get_any(values, node.inputs[1u64])?
+        let bi = get_any(values, node.inputs[2u64])?
+        let me = get_any(values, node.inputs[3u64])?
+        let va = get_any(values, node.inputs[4u64])?
+        return batch_norm_f32(x, sc, bi, me, va, node.float_attr("epsilon", 1e-5f32))?
+    }
+    if op == "Add" || op == "Sub" || op == "Mul" || op == "Div" {
+        let code: u8 = if op == "Add" { OP_ADD } else if op == "Sub" { OP_SUB } else if op == "Mul" { OP_MUL } else { OP_DIV }
+        let a = get_any(values, node.inputs[0u64])?
+        let b = get_any(values, node.inputs[1u64])?
+        if a.dtype != b.dtype { fail rerr("$op operands have different dtypes") }
+        if a.dtype is .F32 { return binary_f32(code, a, b)? }
+        return binary_i64(code, a, b)?
+    }
+    if op == "HardSwish" { return hard_swish_f32(get_any(values, node.inputs[0u64])?) }
+    if op == "HardSigmoid" {
+        let alpha = node.float_attr("alpha", 0.2f32)
+        let beta = node.float_attr("beta", 0.5f32)
+        return hard_sigmoid_f32(get_any(values, node.inputs[0u64])?, alpha, beta)
+    }
+    if op == "Relu" { return relu_f32(get_any(values, node.inputs[0u64])?) }
+    if op == "Sigmoid" { return sigmoid_f32(get_any(values, node.inputs[0u64])?) }
+    if op == "Sqrt" { return sqrt_f32(get_any(values, node.inputs[0u64])?) }
+    if op == "Pow" {
+        let a = get_any(values, node.inputs[0u64])?
+        let b = get_any(values, node.inputs[1u64])?
+        return pow_f32_tensor(a, b)?
+    }
+    if op == "Identity" { return identity_copy(get_any(values, node.inputs[0u64])?) }
+    if op == "GlobalAveragePool" { return global_avg_pool_f32(get_any(values, node.inputs[0u64])?)? }
+    if op == "AveragePool" { return avg_pool_f32(get_any(values, node.inputs[0u64])?, pool_spec(node)?)? }
+    if op == "Resize" {
+        let x = get_any(values, node.inputs[0u64])?
+        if node.inputs.len() < 3u64 || node.inputs[2u64].is_empty() { fail rerr("Resize requires scales input") }
+        let sc = get_any(values, node.inputs[2u64])?
+        if !(sc.dtype is .F32) { fail rerr("Resize scales must be float32") }
+        return resize_nearest_f32(x, sc.f.view_of())?
+    }
+    if op == "Concat" { return concat_node(node, values)? }
+    if op == "Shape" {
+        let x = get_any(values, node.inputs[0u64])?
+        return shape_of_tensor(x)
+    }
+    if op == "Slice" {
+        let x = get_any(values, node.inputs[0u64])?
+        let starts = i64_vec(get_any(values, node.inputs[1u64])?)
+        let ends = i64_vec(get_any(values, node.inputs[2u64])?)
+        let axes: Vec<i64> = if node.inputs.len() > 3u64 && !node.inputs[3u64].is_empty() { i64_vec(get_any(values, node.inputs[3u64])?) } else { Vec.new() }
+        let steps: Vec<i64> = if node.inputs.len() > 4u64 && !node.inputs[4u64].is_empty() { i64_vec(get_any(values, node.inputs[4u64])?) } else { Vec.new() }
+        return slice_tensor(x, starts, ends, axes, steps)?
+    }
+    if op == "Reshape" {
+        let x = get_any(values, node.inputs[0u64])?
+        let target = i64_vec(get_any(values, node.inputs[1u64])?)
+        return reshape_tensor(x, target, node.int_attr("allowzero", 0i64) != 0i64)?
+    }
+    if op == "Squeeze" {
+        let x = get_any(values, node.inputs[0u64])?
+        let axes: Vec<i64> = if node.inputs.len() > 1u64 && !node.inputs[1u64].is_empty() {
+            i64_vec(get_any(values, node.inputs[1u64])?)
+        } else {
+            match node.ints_attr("axes") {
+                .Some(v) => v,
+                .None => Vec.new(),
+            }
+        }
+        return squeeze_tensor(x, axes)?
+    }
+    if op == "Unsqueeze" {
+        let x = get_any(values, node.inputs[0u64])?
+        let axes: Vec<i64> = if node.inputs.len() > 1u64 && !node.inputs[1u64].is_empty() {
+            i64_vec(get_any(values, node.inputs[1u64])?)
+        } else {
+            match node.ints_attr("axes") {
+                .Some(v) => v,
+                .None => Vec.new(),
+            }
+        }
+        return unsqueeze_tensor(x, axes)?
+    }
+    if op == "Transpose" {
+        let x = get_any(values, node.inputs[0u64])?
+        let perm: Vec<u64> = match node.ints_attr("perm") {
+            .Some(v) => {
+                let out: Vec<u64> = Vec.with_capacity(v.len())
+                for d in v { out.push(d.to_u64()) }
+                out
+            },
+            .None => {
+                let r = x.shape.len()
+                let out: Vec<u64> = Vec.with_capacity(r)
+                let k = r
+                while k > 0u64 { k -= 1u64; out.push(k) }
+                out
+            },
+        }
+        return transpose_f32(x, perm)?
+    }
+    if op == "ReduceMean" {
+        let x = get_any(values, node.inputs[0u64])?
+        let axes: Vec<i64> = match node.ints_attr("axes") {
+            .Some(v) => v,
+            .None => {
+                if node.inputs.len() > 1u64 && !node.inputs[1u64].is_empty() { i64_vec(get_any(values, node.inputs[1u64])?) } else { Vec.new() }
+            },
+        }
+        let keep = node.int_attr("keepdims", 1i64) != 0i64
+        return reduce_mean_f32(x, axes, keep)?
+    }
+    if op == "Softmax" { return softmax_f32(get_any(values, node.inputs[0u64])?, node.int_attr("axis", -1i64))? }
+    if op == "MatMul" {
+        let a = get_any(values, node.inputs[0u64])?
+        let b = get_any(values, node.inputs[1u64])?
+        return matmul_f32(a, b)?
+    }
+    fail rerr("unsupported operator \"$op\"")
+}
+
+pub struct OpStat {
+    pub op: str,
+    pub node: str,
+    pub ns: u64,
+}
+
+/// Execute a compiled model. Returns every declared graph output.
+pub fn run(compiled: CompiledModel, mut inputs: Map<str, Tensor>) -> Map<str, Tensor> fails { RunError } {
+    let (out, _) = run_core(compiled, mut inputs, false, false)?
+    out
+}
+
+pub fn run_trace(compiled: CompiledModel, mut inputs: Map<str, Tensor>, trace: bool) -> Map<str, Tensor> fails { RunError } {
+    let (out, _) = run_core(compiled, mut inputs, trace, false)?
+    out
+}
+
+pub fn run_profiled(compiled: CompiledModel, mut inputs: Map<str, Tensor>) -> (Map<str, Tensor>, Vec<OpStat>) fails { RunError } {
+    run_core(compiled, mut inputs, false, true)?
+}
+
+priv fn run_core(compiled: CompiledModel, mut inputs: Map<str, Tensor>, trace: bool, record: bool) -> (Map<str, Tensor>, Vec<OpStat>) fails { RunError } {
+    let values = Values { weights: compiled.weights, made: Map.new() }
+    for name in compiled.inputs {
+        match inputs.shift_remove(name.clone()) {
+            .Some(t) => { values.made.insert(name.clone(), t) },
+            .None => fail rerr("missing input \"$name\""),
+        }
+    }
+    let stats: Vec<OpStat> = Vec.new()
+    for step in 0..compiled.nodes.len() {
+        let node = compiled.nodes[step]
+        let t0 = std.perf.now_ns()
+        let result = exec_node(node, values) catch {
+            RunError { message } => fail rerr("${node.op} (${node.name}): ${message}"),
+        }
+        let t1 = std.perf.now_ns()
+        if node.outputs.len() != 1u64 { fail rerr("node ${node.name} has ${node.outputs.len()} outputs; expected 1") }
+        if record { stats.push(OpStat { op: node.op.clone(), node: node.name.clone(), ns: t1 - t0 }) }
+        if trace {
+            let line = "${node.name} ${node.op} -> ${node.outputs[0u64]} ${std.text.show(result.shape)}\n"
+            dbg(line)
+        }
+        values.made.insert(node.outputs[0u64].clone(), result)
+        for name in compiled.done[step] { let _ = values.made.shift_remove(name.clone()) }
+    }
+    let out: Map<str, Tensor> = Map.new()
+    for name in compiled.outputs {
+        let t = get_any(values, name)?
+        out.insert(name.clone(), t.to_owned())
+    }
+    (out, stats)
+}

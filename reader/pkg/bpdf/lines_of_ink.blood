@@ -1,0 +1,458 @@
+/// Finds the lines of text in the picture of a page: straightens the page,
+/// takes out ruled lines and pictures, then joins letters that stand next to each other.
+namespace bpdf
+
+/// Ink of a page: 1 where there is some.
+pub struct Ink { pub w: u64, pub h: u64, pub on: Vec<u8> }
+
+/// A line of text, in pixels: `x1` and `y1` are past the end.
+@derive(Copy, Eq, Show)
+pub struct Box { pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64 }
+
+pub struct FoundLines {
+    /// The straightened page.
+    pub gray: Gray,
+    pub lines: Vec<Box>,
+    /// Ruled lines, for tables.
+    pub rules: Vec<Box>,
+    /// How far the page was turned back, in degrees.
+    pub tilt: f64,
+}
+
+/// Ink is clearly darker than what is around it, so shadows, shaded cells and pale text all work.
+/// `reach`: how far around a pixel to look.
+pub fn ink_of(g: Gray, reach: u64) -> Ink {
+    let on: Vec<u8> = Vec.filled(g.w * g.h, 0)
+    // The sum of each column over the rows in reach, moved down a row at a time.
+    let cols: Vec<u32> = Vec.filled(g.w, 0)
+    for y in 0..std.num.min(reach, g.h) { for x in 0..g.w { cols[x] += g.px[y * g.w + x].to_u32() } }
+    for y in 0..g.h {
+        if y + reach < g.h { for x in 0..g.w { cols[x] += g.px[(y + reach) * g.w + x].to_u32() } }
+        if y > reach { for x in 0..g.w { cols[x] -= g.px[(y - reach - 1) * g.w + x].to_u32() } }
+        let tall = std.num.min(y + reach + 1, g.h) - (if y > reach { y - reach } else { 0 })
+        let sum: u64 = 0
+        for x in 0..std.num.min(reach, g.w) { sum += cols[x].to_u64() }
+        for x in 0..g.w {
+            if x + reach < g.w { sum += cols[x + reach].to_u64() }
+            if x > reach { sum -= cols[x - reach - 1].to_u64() }
+            let wide = std.num.min(x + reach + 1, g.w) - (if x > reach { x - reach } else { 0 })
+            if g.px[y * g.w + x].to_u64() * wide * tall * 100 < sum * 80 { on[y * g.w + x] = 1 }
+        }
+    }
+    Ink { w: g.w, h: g.h, on: move on }
+}
+
+/// How far the lines of text lean, in degrees. 0 when it can't be told.
+pub fn tilt_of(k: Ink) -> f64 {
+    // The lower edges of the ink: the feet of the letters stand on the lines.
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let step = std.num.max(k.w * k.h / 4_000_000 + 1, 1)
+    for y in 0..(k.h - 1) {
+        let x = y % step
+        while x < k.w {
+            if k.on[y * k.w + x] == 1 && k.on[(y + 1) * k.w + x] == 0 { xs.push(x.to_f64() - k.w.to_f64() / 2.0); ys.push(y.to_f64()) }
+            x += step
+        }
+    }
+    if xs.len() < 200 { return 0.0 }
+    let thin = xs.len() / 30_000 + 1
+    let best: f64 = 0.0
+    let at: f64 = 0.0
+    let flat: f64 = 0.0
+    let room = k.w.to_f64() * 0.13 + 4.0
+    for (from, width, tick) in [(-7.0f64, 14.0f64, 0.25f64), (-0.25, 0.5, 0.03125)] {
+        let middle = at
+        let n = (width / tick).to_u64() + 1
+        for s in 0..n {
+            let angle = middle + from + s.to_f64() * tick
+            let slope = (angle * 3.14159265358979 / 180.0).tan()
+            let bins: Vec<f64> = Vec.filled(((k.h.to_f64() + 2.0 * room) / 2.0).to_u64() + 2, 0.0)
+            let i: u64 = 0
+            while i < xs.len() { bins[((ys[i] - xs[i] * slope + room) / 2.0).to_u64()] += 1.0; i += thin }
+            let score: f64 = 0.0
+            for b in bins { score += b * b }
+            if angle.abs() < 0.001 && flat == 0.0 { flat = score }
+            if score > best { best = score; at = angle }
+        }
+    }
+    if at.abs() < 0.06 || best < flat * 1.02 { 0.0 } else { at }
+}
+
+/// The page turned back by `angle` degrees around its middle.
+pub fn straighten(g: Gray, angle: f64) -> Gray {
+    let s = (angle * 3.14159265358979 / 180.0).sin()
+    let c = (angle * 3.14159265358979 / 180.0).cos()
+    let mx = g.w.to_f64() / 2.0
+    let my = g.h.to_f64() / 2.0
+    let px: Vec<u8> = Vec.filled(g.w * g.h, 255)
+    // Steps of 1/65536 pixel.
+    let dx = (c * 65536.0).to_i64()
+    let dy = (s * 65536.0).to_i64()
+    let most_x = (g.w.to_i64() - 1) * 65536
+    let most_y = (g.h.to_i64() - 1) * 65536
+    for y in 0..g.h {
+        let ry = y.to_f64() - my
+        let sx = ((mx - c * mx - s * ry) * 65536.0).to_i64()
+        let sy = ((my - s * mx + c * ry) * 65536.0).to_i64()
+        for x in 0..g.w {
+            if sx >= 0 && sy >= 0 && sx < most_x && sy < most_y {
+                let ix = (sx >> 16).to_u64()
+                let iy = (sy >> 16).to_u64()
+                let fx = ((sx & 65535) >> 8).to_u32()
+                let fy = ((sy & 65535) >> 8).to_u32()
+                let i = iy * g.w + ix
+                let a = g.px[i].to_u32() * (256 - fx) + g.px[i + 1].to_u32() * fx
+                let b = g.px[i + g.w].to_u32() * (256 - fx) + g.px[i + g.w + 1].to_u32() * fx
+                px[y * g.w + x] = ((a * (256 - fy) + b * fy) >> 16).to_u8()
+            }
+            sx += dx
+            sy += dy
+        }
+    }
+    Gray { w: g.w, h: g.h, px: move px }
+}
+
+/// Takes long straight strokes out of the ink and returns them. `long`: the shortest that counts,
+/// `thick`: the most one may measure across.
+fn take_rules(mut k: Ink, long: u64, thick: u64, across: bool) -> Vec<Box> {
+    let outer = if across { k.h } else { k.w }
+    let inner = if across { k.w } else { k.h }
+    let hop = if across { 1 } else { k.w }
+    let jump = if across { k.w } else { 1 }
+    let done: Vec<Box> = []
+    let open: Vec<Box> = []
+    for o in 0..outer {
+        let runs: Vec<(u64, u64)> = []
+        let i: u64 = 0
+        while i < inner {
+            if k.on[o * jump + i * hop] == 0 { i += 1; continue }
+            let from = i
+            let last = i
+            // A gap of two pixels doesn't end a stroke.
+            while i < inner && i - last <= 2 { if k.on[o * jump + i * hop] == 1 { last = i }; i += 1 }
+            if last + 1 - from >= long { runs.push((from, last + 1)) }
+        }
+        let still: Vec<Box> = []
+        for b in open {
+            let grown = b
+            let met = false
+            for r in runs { if r.0 < b.x1 && r.1 > b.x0 { met = true; grown.x0 = std.num.min(grown.x0, r.0); grown.x1 = std.num.max(grown.x1, r.1) } }
+            if met { grown.y1 = o + 1; still.push(grown) } else if o - b.y1 < 2 { still.push(b) } else { done.push(b) }
+        }
+        for r in runs {
+            let known = false
+            for b in still { if r.0 < b.x1 && r.1 > b.x0 { known = true; break } }
+            if !known { still.push(Box { x0: r.0, y0: o, x1: r.1, y1: o + 1 }) }
+        }
+        open = move still
+    }
+    for b in open { done.push(b) }
+    let out: Vec<Box> = []
+    for b in done {
+        if b.y1 - b.y0 > thick { continue }
+        // Clear it, but leave letters that cross it: ink that goes on above and below.
+        for i in b.x0..b.x1 {
+            let above = b.y0 >= 2 && k.on[(b.y0 - 2) * jump + i * hop] == 1
+            let below = b.y1 + 1 < outer && k.on[(b.y1 + 1) * jump + i * hop] == 1
+            if above && below { continue }
+            for o in (if b.y0 > 0 { b.y0 - 1 } else { 0 })..std.num.min(b.y1 + 1, outer) { k.on[o * jump + i * hop] = 0 }
+        }
+        out.push(if across { b } else { Box { x0: b.y0, y0: b.x0, x1: b.y1, y1: b.x1 } })
+    }
+    out
+}
+
+/// The connected shapes of the ink, with how many pixels each has.
+fn shapes_of(k: Ink) -> Vec<(Box, u64)> {
+    let parent: Vec<u64> = []
+    let boxes: Vec<Box> = []
+    let areas: Vec<u64> = []
+    let before: Vec<(u64, u64, u64)> = []
+    for y in 0..k.h {
+        let now: Vec<(u64, u64, u64)> = []
+        let x: u64 = 0
+        let p: u64 = 0
+        let row = y * k.w
+        while x < k.w {
+            if k.on[row + x] == 0 { x += 1; continue }
+            let from = x
+            while x < k.w && k.on[row + x] == 1 { x += 1 }
+            while p < before.len() && before[p].1 < from { p += 1 }
+            let mine: u64 = 0
+            let have = false
+            let q = p
+            while q < before.len() && before[q].0 <= x {
+                let other = root(mut parent, before[q].2)
+                if !have { mine = other; have = true } else if other != mine {
+                    let keep = std.num.min(mine, other)
+                    let gone = std.num.max(mine, other)
+                    parent[gone] = keep
+                    boxes[keep] = around(boxes[keep], boxes[gone])
+                    areas[keep] += areas[gone]
+                    mine = keep
+                }
+                q += 1
+            }
+            let b = Box { x0: from, y0: y, x1: x, y1: y + 1 }
+            if have { boxes[mine] = around(boxes[mine], b); areas[mine] += x - from } else {
+                mine = parent.len()
+                parent.push(mine)
+                boxes.push(b)
+                areas.push(x - from)
+            }
+            now.push((from, x, mine))
+        }
+        before = move now
+    }
+    let out: Vec<(Box, u64)> = []
+    for i in 0..parent.len() { if parent[i] == i { out.push((boxes[i], areas[i])) } }
+    out
+}
+
+fn root(mut parent: Vec<u64>, i: u64) -> u64 {
+    let r = i
+    while parent[r] != r { r = parent[r] }
+    let at = i
+    while parent[at] != r { let next = parent[at]; parent[at] = r; at = next }
+    r
+}
+
+fn around(a: Box, b: Box) -> Box { Box { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) } }
+
+fn shared(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    let from = std.num.max(a0, b0)
+    let to = std.num.min(a1, b1)
+    if to > from { to - from } else { 0 }
+}
+
+/// How many of `small` lie inside `b`, counted up to 3.
+fn holds(b: Box, small: Vec<Box>) -> u64 {
+    let n: u64 = 0
+    for s in small {
+        if s.x0 > b.x0 && s.x1 < b.x1 && s.y0 > b.y0 && s.y1 < b.y1 { n += 1; if n > 2 { break } }
+    }
+    n
+}
+
+/// Joins shapes into lines of text. `dpi`: pixels to an inch.
+fn join_letters(shapes: Vec<(Box, u64)>, dpi: f64) -> Vec<Box> {
+    let least = std.f64.max(dpi * 0.018, 3.0).to_u64()
+    let most = (dpi * 0.9).to_u64()
+    let heights: Vec<u64> = []
+    for s in shapes {
+        let h = s.0.y1 - s.0.y0
+        let w = s.0.x1 - s.0.x0
+        if h >= least * 2 && h <= most / 2 && w <= h * 8 { heights.push(h) }
+    }
+    if heights.len() == 0 { return [] }
+    heights.sort()
+    let usual = heights[heights.len() / 2]
+    let small: Vec<Box> = []
+    for s in shapes { if s.1 >= 6 && s.0.y1 - s.0.y0 <= usual * 2 { small.push(s.0) } }
+    let letters: Vec<Box> = []
+    let bits: Vec<Box> = []
+    for s in shapes {
+        let b = s.0
+        let h = b.y1 - b.y0
+        let w = b.x1 - b.x0
+        if s.1 < 3 || h > most || w > most * 5 { continue }
+        // A frame or a drawing: other shapes sit inside it.
+        if h > usual * 2 && holds(b, small) > 2 { continue }
+        if h * 2 >= usual && h >= least { letters.push(b) } else if s.1 >= 4 { bits.push(b) }
+    }
+    letters.sort_by { a, b => if a.x0 < b.x0 { .Less } else if a.x0 > b.x0 { .Greater } else if a.y0 < b.y0 { .Less } else if a.y0 > b.y0 { .Greater } else { .Equal } }
+    let lines: Vec<Box> = []
+    // The latest letters of each line: their top and bottom and where they end.
+    let ends: Vec<Box> = []
+    let open: Vec<u64> = []
+    for b in letters {
+        let h = b.y1 - b.y0
+        let best: u64 = 0
+        let found = false
+        let best_share: f64 = 0.0
+        let still: Vec<u64> = []
+        for l in open {
+            let e = ends[l]
+            let eh = e.y1 - e.y0
+            let reach = std.f64.max(std.num.max(eh, h).to_f64() * 1.5, usual.to_f64() * 1.2)
+            if e.x1.to_f64() + dpi * 1.5 >= b.x0.to_f64() { still.push(l) }
+            if b.x0.to_f64() - e.x1.to_f64() > reach { continue }
+            if h > eh * 5 / 2 || eh > h * 7 / 2 { continue }
+            let part = shared(e.y0, e.y1, b.y0, b.y1).to_f64() / std.num.min(h, eh).to_f64()
+            if part > 0.5 && part > best_share { best_share = part; best = l; found = true }
+        }
+        open = move still
+        if found {
+            let e = ends[best]
+            lines[best] = around(lines[best], b)
+            // Follows the line slowly, so a page that isn't quite straight or flat still works.
+            ends[best] = Box { x0: b.x0, x1: std.num.max(e.x1, b.x1), y0: if b.y0 < e.y0 { (e.y0 + b.y0) / 2 } else { (e.y0 * 3 + b.y0) / 4 }, y1: if b.y1 > e.y1 { (e.y1 + b.y1 + 1) / 2 } else { (e.y1 * 3 + b.y1) / 4 } }
+        } else {
+            open.push(lines.len())
+            lines.push(b)
+            ends.push(b)
+        }
+    }
+    // A comma or a quote that found no line of its own is a small mark too.
+    let whole: Vec<Box> = []
+    for l in lines { if (l.y1 - l.y0) * 10 < usual * 9 && l.x1 - l.x0 < usual { bits.push(l) } else { whole.push(l) } }
+    lines = move whole
+    // Dots, commas and hyphens go to the line they sit in or right beside.
+    let alone: Vec<Box> = []
+    for b in bits {
+        let best: u64 = 0
+        let near: f64 = 1.0e9
+        for l in 0..lines.len() {
+            let e = lines[l]
+            let h = (e.y1 - e.y0).to_f64()
+            let mid = (b.y0 + b.y1).to_f64() / 2.0
+            if mid < e.y0.to_f64() - 0.3 * h || mid > e.y1.to_f64() + 0.25 * h { continue }
+            let side = if b.x1 < e.x0 { (e.x0 - b.x1).to_f64() } else if b.x0 > e.x1 { (b.x0 - e.x1).to_f64() } else { 0.0 }
+            if side > 1.3 * h { continue }
+            let off = side + (mid - (e.y0 + e.y1).to_f64() / 2.0).abs()
+            if off < near { near = off; best = l }
+        }
+        if near < 1.0e9 { lines[best] = around(lines[best], b) } else if b.y1 - b.y0 >= least && b.x1 - b.x0 >= least { alone.push(b) }
+    }
+    // A mark on its own is only worth reading if it is big enough: a dash in a table, not a speck.
+    for b in alone { if (b.x1 - b.x0) * 2 >= usual || (b.y1 - b.y0) * 2 >= usual { lines.push(b) } }
+    // Pieces inside another line belong to it.
+    let joined = true
+    while joined {
+        joined = false
+        for i in 0..lines.len() {
+            let a = lines[i]
+            if a.x1 == a.x0 { continue }
+            for j in 0..lines.len() {
+                let b = lines[j]
+                if i == j || b.x1 == b.x0 { continue }
+                let h = std.num.min(b.y1 - b.y0, a.y1 - a.y0)
+                let tall = std.num.max(b.y1 - b.y0, a.y1 - a.y0)
+                let gap = if b.x0 > a.x1 { b.x0 - a.x1 } else if a.x0 > b.x1 { a.x0 - b.x1 } else { 0 }
+                if shared(a.y0, a.y1, b.y0, b.y1) * 10 >= h * 7 && gap <= tall / 2 && tall < h * 3 {
+                    a = around(a, b)
+                    lines[j] = Box { x0: 0, y0: 0, x1: 0, y1: 0 }
+                    joined = true
+                }
+            }
+            lines[i] = a
+        }
+    }
+    let out: Vec<Box> = []
+    for l in lines {
+        // A lone speck or stroke is no text.
+        if l.x1 - l.x0 >= least && l.y1 - l.y0 >= least { out.push(l) }
+    }
+    out.sort_by { a, b => if a.y0 < b.y0 { .Less } else if a.y0 > b.y0 { .Greater } else if a.x0 < b.x0 { .Less } else if a.x0 > b.x0 { .Greater } else { .Equal } }
+    out
+}
+
+/// The height of most of the text: the middle one, where wide lines count for more.
+fn usual_height(lines: Vec<Box>) -> u64 {
+    let all: Vec<(u64, u64)> = []
+    let total: u64 = 0
+    for l in lines { all.push((l.y1 - l.y0, l.x1 - l.x0)); total += l.x1 - l.x0 }
+    all.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let sum: u64 = 0
+    for a in all { sum += a.1; if sum * 2 >= total { return a.0 } }
+    0
+}
+
+/// Cuts boxes that hold two or more printed lines. On coarse scans the letters of tightly set lines
+/// touch, but there is still a pale band between the lines.
+fn split_tall(k: Ink, lines: Vec<Box>) -> Vec<Box> {
+    let usual = usual_height(lines)
+    let out: Vec<Box> = []
+    for l in lines {
+        let h = l.y1 - l.y0
+        if h * 2 < usual * 3 || l.x1 - l.x0 < h * 2 { out.push(l); continue }
+        let ink: Vec<u64> = []
+        let sum: u64 = 0
+        for y in l.y0..l.y1 {
+            let n: u64 = 0
+            for x in l.x0..l.x1 { if k.on[y * k.w + x] != 0 { n += 1 } }
+            ink.push(n)
+            sum += n
+        }
+        // The usual height may itself come from merged boxes, so try every number of lines that fits.
+        let best: Vec<u64> = []
+        for n in 2..(std.num.min(h * 3 / (usual * 2) + 2, 9)) {
+            let cuts: Vec<u64> = []
+            for j in 1..n {
+                let mid = h * j / n
+                let near = std.num.max(h / n / 3, 1)
+                let low = mid
+                for y in (mid - std.num.min(near, mid))..std.num.min(mid + near + 1, h) { if ink[y] < ink[low] { low = y } }
+                // Pale beside the lines on both sides of it.
+                if ink[low] * h * 5 < sum * 2 { cuts.push(low) }
+            }
+            if cuts.len() == n - 1 && cuts.len() > best.len() { best = move cuts }
+        }
+        let from: u64 = 0
+        best.push(h)
+        for c in best {
+            // Tight around the ink of its own line.
+            let part = Box { x0: l.x1, y0: l.y1, x1: l.x0, y1: l.y0 }
+            for y in (l.y0 + from)..(l.y0 + c) {
+                // Not the tip of a letter from the other line.
+                if best.len() > 1 && ink[y - l.y0] * h * 12 < sum { continue }
+                if ink[y - l.y0] == 0 { continue }
+                part.y0 = std.num.min(part.y0, y)
+                part.y1 = y + 1
+                for x in l.x0..l.x1 { if k.on[y * k.w + x] != 0 { part.x0 = std.num.min(part.x0, x); part.x1 = std.num.max(part.x1, x + 1) } }
+            }
+            if part.x1 > part.x0 { out.push(part) }
+            from = c
+        }
+    }
+    out
+}
+
+/// Two boxes can hold the same printed line after a cut. It must be read once only.
+fn no_doubles(lines: Vec<Box>) -> Vec<Box> {
+    let usual = usual_height(lines)
+    let all = lines.clone()
+    all.sort_by { a, b => if a.y0 < b.y0 { .Less } else if a.y0 > b.y0 { .Greater } else if a.x0 < b.x0 { .Less } else if a.x0 > b.x0 { .Greater } else { .Equal } }
+    let gone: Vec<bool> = Vec.filled(all.len(), false)
+    for i in 0..all.len() {
+        if gone[i] { continue }
+        for j in (i + 1)..all.len() {
+            let a = all[i]
+            let b = all[j]
+            if b.y0 >= a.y1 { break }
+            if gone[j] { continue }
+            let low = std.num.min(a.y1 - a.y0, b.y1 - b.y0)
+            let thin = std.num.min(a.x1 - a.x0, b.x1 - b.x0)
+            if shared(a.x0, a.x1, b.x0, b.x1) * 2 < thin || shared(a.y0, a.y1, b.y0, b.y1) * 3 < low { continue }
+            let both = around(a, b)
+            if (both.y1 - both.y0) * 2 < usual * 3 { all[i] = both; gone[j] = true }
+            else if b.y1 > a.y1 && (b.y1 - a.y1) * 2 >= usual { all[j].y0 = a.y1 }
+            else { gone[j] = true }
+        }
+    }
+    let out: Vec<Box> = []
+    for i in 0..all.len() { if !gone[i] { out.push(all[i]) } }
+    out
+}
+
+/// The lines of text on a page picture. `dpi`: pixels to an inch.
+pub fn find_text_lines(page: Gray, dpi: f64) -> FoundLines {
+    let g = page.clone()
+    // White text on a black page: a negative.
+    let dark: u64 = 0
+    let at: u64 = 0
+    while at < g.px.len() { if g.px[at] < 110 { dark += 1 }; at += 7 }
+    if dark * 7 * 10 > g.px.len() * 6 { for i in 0..g.px.len() { g.px[i] = 255 - g.px[i] } }
+    let reach = std.num.max((dpi * 0.09).to_u64(), 6)
+    let k = ink_of(g, reach)
+    let tilt = tilt_of(k)
+    let flat = if tilt != 0.0 { straighten(g, tilt) } else { move g }
+    if tilt != 0.0 { k = ink_of(flat, reach) }
+    let long = (dpi * 0.55).to_u64()
+    let thick = std.f64.max(dpi * 0.045, 3.0).to_u64()
+    let rules = take_rules(mut k, long, thick, true)
+    for r in take_rules(mut k, long, thick, false) { rules.push(r) }
+    let lines = no_doubles(split_tall(k, join_letters(shapes_of(k), dpi)))
+    FoundLines { gray: move flat, lines: move lines, rules: move rules, tilt }
+}

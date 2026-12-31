@@ -16,9 +16,9 @@ read -r cmdline < /proc/cmdline
 for arg in $cmdline; do
     case "$arg" in bs.disks=*) count=${arg#*=} ;; esac
 done
-case "$count" in 0|1|2|3|4|5|6) ;; *) exit 1 ;; esac
+case "$count" in 0|1|2|3|4|5|6|7) ;; *) exit 1 ;; esac
 layers=
-for dev in a b c d e f; do
+for dev in a b c d e f g; do
     [ "$count" -gt 0 ] || break
     mount -t squashfs -o ro,nosuid,nodev /dev/vd$dev /layer-$dev
     layers=/layer-$dev${layers:+:$layers}

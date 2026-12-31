@@ -1,0 +1,318 @@
+/// Tests of the reader: filters, fonts, layout, tables, repair.
+namespace bpdf
+
+fn text_of(v: Vec<u32>) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in v { let _ = b.push_scalar(c) }
+    b.into_str_lossy()
+}
+
+fn u32s(s: [u8]) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for b in s { v.push(b.to_u32()) }
+    v
+}
+
+/// A one-page PDF with the given drawing commands and no index, which also exercises repair.
+fn page(content: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    b.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>\nendobj\n4 0 obj\n<< /Length ")
+    b.push_u64(content.len())
+    b.push_str(" >>\nstream\n")
+    b.push_str(content)
+    b.push_str("\nendstream\nendobj\n5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n")
+    b.into_vec()
+}
+
+fn md(content: str) -> str needs { std.tasks.Tasks } fails { pdf.Error } {
+    let res = convert(page(content).view_of(), "", Style { markdown: true, keep_repeats: false, pictures_only: false }, .None)?
+    res.text.clone().into_str_lossy()
+}
+
+test "ascii85, run length and lzw" {
+    assert un_ascii85("87cURD]i,\"Ebo80~>").view_of().eq("Hello World!")
+    assert un_ascii85("z~>").len() == 4
+    let rl: [u8; 7] = [2, 'a', 'b', 'c', 254, 'x', 128]
+    assert un_runlength(rl).view_of().eq("abcxxx")
+    // The example of the PDF specification.
+    let lzw: [u8; 9] = [0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01]
+    let want: [u8; 10] = [45, 45, 45, 45, 45, 65, 45, 45, 45, 66]
+    assert un_lzw(lzw, true).view_of().eq(want)
+}
+
+test "numbers and strings" {
+    assert parse_num("-12.5") == -12.5
+    assert parse_num("--4") == -4.0
+    let s = Scanner.new()
+    let t = next_tok("(a\\(b\\)\\101(c)) Tj", mut s)
+    assert t is .Str { len: 8, .. }
+    assert s.pool.view_of().eq("a(b)A(c)")
+    assert next_tok("<48 65>", mut Scanner.new()) is .Str { len: 2, .. }
+}
+
+test "glyph names" {
+    let names = glyph_table()
+    assert glyph_char(names, "A") == 65
+    assert glyph_char(names, "uni20AC") == 0x20AC
+    assert glyph_char(names, "one.taboldstyle") == '1'
+    assert glyph_char(names, "nosuchglyph") == 0
+}
+
+test "text maps with ranges and several letters" {
+    let ranges: Vec<CodeRange> = []
+    let uni: Map<u32, u32> = Map.new()
+    let cid: Map<u32, u32> = Map.new()
+    let seqs: Vec<u32> = []
+    read_cmap("1 beginbfchar <0003> <00660069> endbfchar 2 beginbfrange <0010> <0012> <0041> <0020> <0021> [<0058> <0059>] endbfrange", mut ranges, mut uni, mut cid, mut seqs)
+    assert uni.get_cloned(0x11u32) == Option.Some(66u32)
+    assert uni.get_cloned(0x21u32) == Option.Some(89u32)
+    assert (uni.get_cloned(3u32) ?? 0) >= SEQ
+    assert seqs.len() == 2 && seqs[0] == 'f' && seqs[1] == 'i'
+}
+
+test "a broken word is healed and a compound kept" {
+    let p = u32s("infor")
+    p.push('-')
+    extend(mut p, u32s("mation").view_of())
+    assert text_of(p) == "information"
+    let q = u32s("Smith-")
+    extend(mut q, u32s("Jones").view_of())
+    assert text_of(q) == "Smith-Jones"
+}
+
+test "headings, paragraphs and lists" {
+    provide { std.tasks.PoolTasks } {
+    let out = md("BT /F2 20 Tf 72 720 Td (Annual report) Tj ET BT /F1 10 Tf 14 TL 72 690 Td (Sales grew in every region this year and the com-) Tj T* (pany opened two offices.) Tj ET BT /F1 10 Tf 14 TL 72 640 Td (- First point) Tj T* (- Second point) Tj ET")?
+    assert out == "# Annual report\n\nSales grew in every region this year and the company opened two offices.\n\n- First point\n- Second point\n\n"
+    }
+}
+
+test "a table by its lines" {
+    provide { std.tasks.PoolTasks } {
+    let out = md("72 700 200 -20 re 72 680 200 -20 re 72 660 200 -20 re S 172 700 m 172 640 l S BT /F1 10 Tf 76 686 Td (Name) Tj 100 0 Td (Price) Tj -100 -20 Td (Tea) Tj 100 0 Td (4) Tj -100 -20 Td (Milk) Tj 100 0 Td (7) Tj ET")?
+    assert out == "| Name | Price |\n| --- | --- |\n| Tea | 4 |\n| Milk | 7 |\n\n"
+    }
+}
+
+test "two columns read one after the other" {
+    provide { std.tasks.PoolTasks } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("BT /F1 10 Tf 12 TL 72 700 Td ")
+    for i in 0..6 { b.push_str("(left column text number $i that runs on) Tj T* ") }
+    b.push_str("ET BT /F1 10 Tf 12 TL 320 700 Td ")
+    for i in 0..6 { b.push_str("(right column text number $i that runs on) Tj T* ") }
+    b.push_str("ET")
+    let out = md(b.into_str_lossy())?
+    let last_left = std.text.find(out, "left column text number 5")?
+    let first_right = std.text.find(out, "right column text number 0")?
+    assert last_left < first_right
+    }
+}
+
+test "words apart by moves, not spaces" {
+    provide { std.tasks.PoolTasks } {
+    assert md("BT /F1 10 Tf 72 700 Td [(Hello)-300(world)-20(s)] TJ ET")? == "Hello worlds\n\n"
+    }
+}
+
+test "sideways text is read too" {
+    provide { std.tasks.PoolTasks } {
+    assert md("BT /F1 10 Tf 0 1 -1 0 100 100 Tm (Turned page) Tj ET")? == "Turned page\n\n"
+    }
+}
+
+test "a file that is no PDF fails cleanly" {
+    let failed = try {
+        let _ = provide { std.tasks.PoolTasks } { convert("this is not a pdf at all, just words", "", Style { markdown: true, keep_repeats: false, pictures_only: false }, .None)? }
+        false
+    } catch { _ => true }
+    assert failed
+}
+
+fn read_order(looks: str, rtl: bool) -> str {
+    let v: Vec<u32> = []
+    for c: u32 in looks.chars() { v.push(c) }
+    text_of(logical(v, rtl))
+}
+
+test "right-to-left text in reading order" {
+    // Given as it looks from left to right.
+    assert read_order("םלוע םולש", true) == "שלום עולם"
+    assert read_order("2024 תנש", true) == "שנת 2024"
+    assert read_order("3.5% לש הילע", true) == "עליה של 3.5%"
+    assert read_order("Blood 2 תפש", true) == "שפת Blood 2"
+    assert read_order("(ןושאר) קרפ", true) == "פרק (ראשון)"
+    assert read_order(")ןושאר( קרפ", true) == "פרק (ראשון)"
+    assert read_order("The word םולש means peace", false) == "The word שלום means peace"
+    assert read_order("From םלוע םולש to 12", false) == "From שלום עולם to 12"
+    assert read_order("%3.5 ةبسن", true) == "نسبة 3.5%"
+    assert read_order("plain (text) 12", false) == "plain (text) 12"
+}
+
+test "vowel signs stay on their letter" {
+    // Shin with a point, lamed, printed as lamed, shin, point.
+    let looks: Vec<u32> = [0x5DC, 0x5E9, 0x5C1, 0x5B8]
+    assert logical(looks, true) == [0x5E9u32, 0x5C1, 0x5B8, 0x5DC]
+}
+
+test "joined Arabic shapes become plain letters" {
+    // Lam-alef in one shape, printed left to right as alef, lam.
+    let out: Vec<u32> = []
+    push_plain(mut out, 0xFEFB)
+    assert out == [0x627u32, 0x644]
+    assert logical(out, true) == [0x644u32, 0x627]
+}
+
+test "rows of figures without lines between them" {
+    provide { std.tasks.PoolTasks } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("72 700 m 372 700 l S 72 680 m 372 680 l S 72 640 m 372 640 l S BT /F1 10 Tf ")
+    let y: u64 = 686
+    for row in ["(Model) Tj 100 0 Td (Speed) Tj 100 0 Td (Score)", "(Small) Tj 100 0 Td (10) Tj 100 0 Td (7.5)", "(Large) Tj 100 0 Td (4) Tj 100 0 Td (9.1)"] {
+        b.push_str("1 0 0 1 80 $y Tm $row Tj ")
+        y -= 20
+    }
+    b.push_str("ET")
+    assert md(b.into_str_lossy())? == "| Model | Speed | Score |\n| --- | --- | --- |\n| Small | 10 | 7.5 |\n| Large | 4 | 9.1 |\n\n"
+    }
+}
+
+test "entries with a hanging indent stay whole" {
+    provide { std.tasks.PoolTasks } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("BT /F1 10 Tf 12 TL 72 700 Td ")
+    for n in 1..5 { b.push_str("(Person number $n, Associate Director, Division of) Tj 12 -12 Td (Financial Affairs, Board) Tj -12 -12 Td ") }
+    b.push_str("ET")
+    let out = md(b.into_str_lossy())?
+    assert std.text.starts_with(out, "Person number 1, Associate Director, Division of Financial Affairs, Board\n\nPerson number 2,")
+}
+}
+
+/// A page with two rows of "letters" (blocks), a rule under them and a speck.
+fn drawn_page(lean: f64) -> Gray {
+    let g = Gray { w: 600, h: 400, px: Vec.filled(240000, 250) }
+    for row in 0..5 {
+        for i in 0..30 {
+            for y in 0..18 {
+                for x in 0..10 {
+                    let px = 40 + i * 16 + x
+                    let py = 100.0 + row.to_f64() * 50.0 + y.to_f64() + px.to_f64() * lean
+                    g.px[py.to_u64() * 600 + px] = 30
+                }
+            }
+        }
+    }
+    for x in 40..560 {
+        let y = (370.0 + x.to_f64() * lean).to_u64()
+        g.px[y * 600 + x] = 30
+        g.px[(y + 1) * 600 + x] = 30
+    }
+    g.px[20 * 600 + 300] = 30
+    g
+}
+
+test "finds the lines on a page picture" {
+    let found = find_text_lines(drawn_page(0.0), 200.0)
+    assert found.lines.len() == 5
+    assert found.lines[0] == Box { x0: 40, y0: 100, x1: 514, y1: 118 }
+    assert found.rules.len() == 1
+    assert found.tilt == 0.0
+}
+
+test "straightens a leaning page first" {
+    let found = find_text_lines(drawn_page(0.03), 200.0)
+    assert found.lines.len() == 5
+    assert found.tilt > 1.5 && found.tilt < 1.9
+}
+
+test "reads fax rows" {
+    // Group 4, 8 wide: a row that is all white like the one before (V0 = 1), then 3 white, 2 black, 3 white
+    // (horizontal 001, white 3 = 1000, black 2 = 11, then V0 = 1), then the same row again (V0 three times).
+    let d: Vec<u8> = [0x98, 0xfc]
+    let g = read_fax(d.view_of(), -1.0, 8, 3, false)
+    assert g.w == 8 && g.h == 3
+    for x in 0..8 {
+        assert g.px[x] == 255
+        assert g.px[8 + x] == (if x == 3 || x == 4 { 0 } else { 255 })
+        assert g.px[16 + x] == g.px[8 + x]
+    }
+}
+
+test "a turned picture keeps its places" {
+    // A page 40 by 20 points at 2 pixels a point, with one dark pixel.
+    let g = Gray { w: 80, h: 40, px: Vec.filled(3200, 255) }
+    g.px[5 * 80 + 12] = 0
+    let page = PagePicture { gray: g, left: 100.0, top: 500.0, scale: 2.0 }
+    let whole = Box { x0: 0, y0: 0, x1: 80, y1: 40 }
+    for d in [0u8, 1, 2, 3] {
+        let t = turned(page.gray, whole, d)
+        assert t.w * t.h == 3200
+        let seen: u64 = 0
+        for i in 0..3200 {
+            if t.px[i] != 0 { continue }
+            seen += 1
+            let (x, y) = back(place_of(page, whole, d), (i % t.w).to_f64() + 0.5, (i / t.w).to_f64() + 0.5)
+            assert (x - 106.25).abs() < 0.01 && (y - 497.25).abs() < 0.01
+        }
+        assert seen == 1
+    }
+}
+
+test "sideways text is a stack of short lines" {
+    let lines: Vec<Box> = []
+    // Twelve letters one above the other, and beside them the numbers of a table column.
+    for i in 0..12 { lines.push(Box { x0: 10, y0: 100 + i * 20, x1: 38, y1: 118 + i * 20 }) }
+    for i in 0..12 { lines.push(Box { x0: 300, y0: 100 + i * 40, x1: 316, y1: 124 + i * 40 }) }
+    lines.sort_by { a, b => if a.y0 < b.y0 { .Less } else if a.y0 > b.y0 { .Greater } else { .Equal } }
+    let stacks = take_stacks(mut lines)
+    assert stacks.len() == 1 && stacks[0].x0 == 10 && stacks[0].y0 == 100 && stacks[0].y1 == 338
+    assert lines.len() == 12 && lines[0].x0 == 300
+}
+
+test "read letters get a size and a line to stand on" {
+    // "Hp" in a box 92 pixels high at 1 pixel a point: 0.71 above the line and 0.21 below it.
+    let l = ReadLine { b: Box { x0: 0, y0: 0, x1: 100, y1: 92 }, at: [25.0, 75.0], ch: [72, 112], sure: 0.9 }
+    let out: Vec<Glyph> = []
+    place_letters(l, Place { x: 0.0, y: 200.0, scale: 1.0, dir: 0 }, 0.0, mut out)
+    assert out.len() == 2
+    assert (out[0].size - 100.0).abs() < 0.01 && (out[0].y - 129.0).abs() < 0.01
+    assert out[0].x1 == 50.0 && out[1].x0 == 50.0
+}
+
+fn mended(t: str) -> str {
+    let v: Vec<u32> = []
+    for c: u32 in t.chars() { v.push(c) }
+    mend(mut v)
+    let b = std.bytes.Bytes.new()
+    for c in v { let _ = b.push_scalar(c) }
+    b.into_str_lossy()
+}
+
+test "mends typewriter digits" {
+    assert mended("appr0ved l0 21o7 1O:3O") == "approved 10 2107 10:30"
+    // Codes and plain words stay as they are.
+    assert mended("AB0C A0 lo Il x0y 4F0A oil") == "AB0C A0 lo Il x0y 4F0A oil"
+}
+
+test "two lines that touch are cut apart" {
+    let k = Ink { w: 200, h: 60, on: Vec.filled(12000, 0) }
+    for x in 10..190 {
+        for y in 5..20 { if x % 3 != 0 { k.on[y * 200 + x] = 1 } }
+        for y in 28..43 { if x % 3 != 0 { k.on[y * 200 + x] = 1 } }
+    }
+    // One letter reaches down into the next line.
+    for y in 20..28 { k.on[y * 200 + 50] = 1 }
+    let got = split_tall(k, [Box { x0: 10, y0: 5, x1: 190, y1: 43 }, Box { x0: 10, y0: 45, x1: 190, y1: 60 }, Box { x0: 10, y0: 45, x1: 190, y1: 60 }])
+    assert got.len() == 4 && got[0].y0 == 5 && got[1].y1 == 43
+}
+
+test "a line in two boxes is read once" {
+    let a = Box { x0: 0, y0: 0, x1: 300, y1: 20 }
+    let same = Box { x0: 2, y0: 6, x1: 300, y1: 19 }
+    let next = Box { x0: 0, y0: 12, x1: 300, y1: 42 }
+    let beside = Box { x0: 320, y0: 2, x1: 400, y1: 20 }
+    let got = no_doubles([a, same, next, beside, Box { x0: 0, y0: 60, x1: 300, y1: 80 }])
+    assert got.len() == 4
+    for g in got { if g.x0 == 0 && g.y1 == 42 { assert g.y0 == 20 } }
+}

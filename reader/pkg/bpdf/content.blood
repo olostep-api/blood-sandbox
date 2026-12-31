@@ -1,0 +1,417 @@
+/// Runs a page's drawing commands and records every character with its place on the page.
+namespace bpdf
+
+/// One character. Coordinates are turned so that text always runs left to right and up is
+/// positive, whatever way it was printed; `dir` says which way that was.
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    pub x0: f64,
+    pub x1: f64,
+    pub y: f64,
+    pub size: f64,
+    pub ch: u32,
+    pub dir: u8,
+    pub flags: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Mat { pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub e: f64, pub f: f64 }
+
+pub const IDENTITY: Mat = Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+/// `m` applied first, then `n`.
+pub fn mul(m: Mat, n: Mat) -> Mat {
+    Mat {
+        a: m.a * n.a + m.b * n.c,
+        b: m.a * n.b + m.b * n.d,
+        c: m.c * n.a + m.d * n.c,
+        d: m.c * n.b + m.d * n.d,
+        e: m.e * n.a + m.f * n.c + n.e,
+        f: m.e * n.b + m.f * n.d + n.f,
+    }
+}
+
+/// Stands for a character whose text the PDF does not give.
+pub const UNKNOWN: u32 = 0xFFFD
+
+const NO_FONT: u64 = 18_446_744_073_709_551_615
+
+@derive(Copy)
+struct State {
+    ctm: Mat,
+    font: u64,
+    size: f64,
+    char_gap: f64,
+    word_gap: f64,
+    stretch: f64,
+    leading: f64,
+    rise: f64,
+}
+
+/// Everything kept across pages.
+pub struct Reader {
+    pub names: Map<str, u32>,
+    pub fonts: Vec<Font>,
+    pub font_of: Map<u32, u64>,
+    pub glyphs: Vec<Glyph>,
+    /// Straight lines drawn on the page, which can be the borders of tables.
+    pub edges: Vec<Edge>,
+    /// Characters drawn whose text the PDF doesn't give.
+    pub unknown: u64,
+    /// Images drawn on the page, to tell scanned pages apart.
+    pub images: u64,
+    pub pictures: Vec<Picture>,
+    /// Drawing commands left before giving up on a hostile file.
+    pub budget: u64,
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { names: glyph_table(), fonts: [], font_of: Map.new(), glyphs: [], edges: [], unknown: 0, images: 0, pictures: [], budget: 200_000_000 }
+}
+
+/// Reads one page into `r.glyphs`.
+pub fn read_page(data: [u8], mut doc: pdf.Doc, mut r: Reader, page: pdf.PageInfo) fails { pdf.Error } {
+    r.glyphs.clear()
+    r.edges.clear()
+    r.images = 0
+    r.pictures.clear()
+    r.unknown = 0
+    let pid = pdf.get_obj(data, mut doc, page.obj_num)?
+    let res: Option<pdf.ObjId> = match entry(data, mut doc, pid, "Resources") {
+        .Some(own) => .Some(own),
+        .None => match page.inh_resources { .Some(up) => resolve(data, mut doc, up), .None => .None },
+    }
+    let .Some(contents) = entry(data, mut doc, pid, "Contents") else { return }
+    let all: Vec<u8> = []
+    match pdf.arena_get(doc.arena, contents) {
+        .Stream { .. } => { all = stream_bytes(data, mut doc, contents)? },
+        .Array { .. } => {
+            for it in items_of(doc, contents) {
+                if resolve(data, mut doc, it) is .Some(part) {
+                    let b = stream_bytes(data, mut doc, part)?
+                    all.push_bytes(b.view_of())
+                    all.push('\n')
+                }
+            }
+        },
+        _ => {},
+    }
+    let start = State { ctm: IDENTITY, font: NO_FONT, size: 0.0, char_gap: 0.0, word_gap: 0.0, stretch: 1.0, leading: 0.0, rise: 0.0 }
+    run(data, mut doc, mut r, all.view_of(), res, start, 0)?
+}
+
+fn arg(args: Vec<Tok>, i: u64) -> f64 {
+    if i < args.len() { if args[i] is .Num(v) { return v } }
+    0.0
+}
+
+fn matrix_of(args: Vec<Tok>) -> Mat {
+    Mat { a: arg(args, 0), b: arg(args, 1), c: arg(args, 2), d: arg(args, 3), e: arg(args, 4), f: arg(args, 5) }
+}
+
+fn run(data: [u8], mut doc: pdf.Doc, mut r: Reader, d: [u8], res: Option<pdf.ObjId>, start: State, depth: u64) fails { pdf.Error } {
+    let s = Scanner.new()
+    let gs = start
+    let stack: Vec<State> = []
+    let tm = IDENTITY
+    let line = IDENTITY
+    let args: Vec<Tok> = []
+    // The path being drawn: its lines, where it is and where it began.
+    let path: Vec<Edge> = []
+    let px: f64 = 0.0
+    let py: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    loop () {
+        let t = next_tok(d, mut s)
+        let code: u64 = 0
+        match t {
+            .End => break,
+            .Op { code: c, .. } => { code = c },
+            _ => {
+                if args.len() < 100_000 { args.push(t) }
+                continue()
+            },
+        }
+        if r.budget == 0 { fail pdf.Error.LimitExceeded { what: "drawing commands" } }
+        r.budget -= 1
+        match code {
+            // q Q cm
+            0x71 => { if stack.len() < 512 { stack.push(gs) } },
+            0x51 => { if stack.len() > 0 { gs = stack.pop() catch { _ => gs } } },
+            0x636D => { gs.ctm = mul(matrix_of(args), gs.ctm) },
+            // BT
+            0x4254 => {
+                tm = IDENTITY
+                line = IDENTITY
+            },
+            // Tf
+            0x5466 => {
+                if args.len() >= 2 {
+                    gs.size = arg(args, args.len() - 1)
+                    if args[args.len() - 2] is .Name { start: a, len: n } {
+                        gs.font = find_font(data, mut doc, mut r, res, s.pool.view_of()[a..(a + n)])
+                    }
+                }
+            },
+            // Tc Tw Tz TL Ts
+            0x5463 => { gs.char_gap = arg(args, 0) },
+            0x5477 => { gs.word_gap = arg(args, 0) },
+            0x547A => { gs.stretch = arg(args, 0) / 100.0 },
+            0x544C => { gs.leading = arg(args, 0) },
+            0x5473 => { gs.rise = arg(args, 0) },
+            // Td TD Tm T*
+            0x5464 => {
+                line = shift(line, arg(args, 0), arg(args, 1))
+                tm = line
+            },
+            0x5444 => {
+                gs.leading = 0.0 - arg(args, 1)
+                line = shift(line, arg(args, 0), arg(args, 1))
+                tm = line
+            },
+            0x546D => {
+                line = matrix_of(args)
+                tm = line
+            },
+            0x542A => {
+                line = shift(line, 0.0, 0.0 - gs.leading)
+                tm = line
+            },
+            // Tj ' " TJ
+            0x546A | 0x544A => show_all(mut r, gs, mut tm, args, s.pool.view_of()),
+            0x27 => {
+                line = shift(line, 0.0, 0.0 - gs.leading)
+                tm = line
+                show_all(mut r, gs, mut tm, args, s.pool.view_of())
+            },
+            0x22 => {
+                gs.word_gap = arg(args, 0)
+                gs.char_gap = arg(args, 1)
+                line = shift(line, 0.0, 0.0 - gs.leading)
+                tm = line
+                if args.len() > 2 {
+                    let last: Vec<Tok> = [args[2]]
+                    show_all(mut r, gs, mut tm, last, s.pool.view_of())
+                }
+            },
+            // Do
+            0x446F => {
+                if args.len() > 0 {
+                    if args[0] is .Name { start: a, len: n } {
+                        draw_object(data, mut doc, mut r, res, s.pool.view_of()[a..(a + n)], gs, depth)?
+                    }
+                }
+            },
+            // gs, which can also set the font
+            0x6773 => {
+                if args.len() > 0 {
+                    if args[0] is .Name { start: a, len: n } {
+                        if find_resource(data, mut doc, res, "ExtGState", s.pool.view_of()[a..(a + n)]) is .Some(g) {
+                            if entry(data, mut doc, g, "Font") is .Some(pair) {
+                                let two = items_of(doc, pair)
+                                if two.len() == 2 {
+                                    gs.font = font_at(data, mut doc, mut r, two[0])
+                                    gs.size = number(data, mut doc, two[1]) ?? gs.size
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            // m l h re, and the end points of curves
+            0x6D => {
+                px = arg(args, 0)
+                py = arg(args, 1)
+                sx = px
+                sy = py
+            },
+            0x6C => {
+                add_line(mut path, gs.ctm, px, py, arg(args, 0), arg(args, 1))
+                px = arg(args, 0)
+                py = arg(args, 1)
+            },
+            0x68 => {
+                add_line(mut path, gs.ctm, px, py, sx, sy)
+                px = sx
+                py = sy
+            },
+            0x7265 => add_box(mut path, gs.ctm, arg(args, 0), arg(args, 1), arg(args, 2), arg(args, 3)),
+            0x63 | 0x76 | 0x79 => {
+                if args.len() >= 2 {
+                    px = arg(args, args.len() - 2)
+                    py = arg(args, args.len() - 1)
+                }
+            },
+            // S s f F f* B B* b b*
+            0x53 | 0x73 | 0x66 | 0x46 | 0x662A | 0x42 | 0x422A | 0x62 | 0x622A => {
+                if code == 0x73 || code == 0x62 || code == 0x622A { add_line(mut path, gs.ctm, px, py, sx, sy) }
+                for e in path { if r.edges.len() < 50_000 { r.edges.push(e) } }
+                path.clear()
+            },
+            // n
+            0x6E => path.clear(),
+            // ID
+            0x4944 => {
+                r.images += 1
+                skip_inline_image(d, mut s)
+            },
+            _ => {},
+        }
+        args.clear()
+        s.pool.clear()
+        continue()
+    }
+}
+
+fn place(m: Mat, x: f64, y: f64) -> (f64, f64) { (x * m.a + y * m.c + m.e, x * m.b + y * m.d + m.f) }
+
+/// Keeps a line of the path when it's flat or upright on the page.
+fn add_line(mut path: Vec<Edge>, m: Mat, ax: f64, ay: f64, bx: f64, by: f64) {
+    if path.len() >= 10_000 { return }
+    let (x0, y0) = place(m, ax, ay)
+    let (x1, y1) = place(m, bx, by)
+    if (x0 - x1).abs() < 0.7 || (y0 - y1).abs() < 0.7 { path.push(Edge { x0, y0, x1, y1 }) }
+}
+
+/// A box's four sides, or one line when the box is thin enough to be one.
+fn add_box(mut path: Vec<Edge>, m: Mat, x: f64, y: f64, w: f64, h: f64) {
+    let (x0, y0) = place(m, x, y)
+    let (x1, y1) = place(m, x + w, y + h)
+    let along = (x1 - x0).abs()
+    let up = (y1 - y0).abs()
+    if path.len() >= 10_000 || (m.b != 0.0 && m.a != 0.0) { return }
+    let cx = (x0 + x1) / 2.0
+    let cy = (y0 + y1) / 2.0
+    if up < 3.0 { path.push(Edge { x0, y0: cy, x1, y1: cy }) }
+    else if along < 3.0 { path.push(Edge { x0: cx, y0, x1: cx, y1 }) }
+    else {
+        path.push(Edge { x0, y0, x1, y1: y0 })
+        path.push(Edge { x0, y0: y1, x1, y1 })
+        path.push(Edge { x0, y0, x1: x0, y1 })
+        path.push(Edge { x0: x1, y0, x1, y1 })
+    }
+}
+
+fn shift(m: Mat, x: f64, y: f64) -> Mat {
+    Mat { a: m.a, b: m.b, c: m.c, d: m.d, e: x * m.a + y * m.c + m.e, f: x * m.b + y * m.d + m.f }
+}
+
+/// A resource, not followed when it's a reference, so fonts can be remembered by object number.
+fn raw_resource(data: [u8], mut doc: pdf.Doc, res: Option<pdf.ObjId>, kind: [u8], name: [u8]) -> Option<pdf.ObjId> {
+    let .Some(all) = res else { return .None }
+    let .Some(group) = entry(data, mut doc, all, kind) else { return .None }
+    entry_raw(data, doc, group, name)
+}
+
+fn find_resource(data: [u8], mut doc: pdf.Doc, res: Option<pdf.ObjId>, kind: [u8], name: [u8]) -> Option<pdf.ObjId> {
+    match raw_resource(data, mut doc, res, kind, name) {
+        .Some(id) => resolve(data, mut doc, id),
+        .None => .None,
+    }
+}
+
+fn find_font(data: [u8], mut doc: pdf.Doc, mut r: Reader, res: Option<pdf.ObjId>, name: [u8]) -> u64 {
+    match raw_resource(data, mut doc, res, "Font", name) {
+        .Some(id) => font_at(data, mut doc, mut r, id),
+        .None => NO_FONT,
+    }
+}
+
+fn font_at(data: [u8], mut doc: pdf.Doc, mut r: Reader, id: pdf.ObjId) -> u64 {
+    let num: u32 = 0
+    if pdf.arena_get(doc.arena, id) is .Ref { num: n, .. } { num = n }
+    if num != 0 { if r.font_of.get_cloned(num) is .Some(i) { return i } }
+    let .Some(dict) = resolve(data, mut doc, id) else { return NO_FONT }
+    let f = load_font(data, mut doc, r.names, dict)
+    let i = r.fonts.len()
+    r.fonts.push(move f)
+    if num != 0 { r.font_of.insert(num, i) }
+    i
+}
+
+fn draw_object(data: [u8], mut doc: pdf.Doc, mut r: Reader, res: Option<pdf.ObjId>, name: [u8], gs: State, depth: u64) fails { pdf.Error } {
+    let .Some(x) = find_resource(data, mut doc, res, "XObject", name) else { return }
+    if entry_is(data, mut doc, x, "Subtype", "Image") {
+        r.images += 1
+        if r.pictures.len() < 400 { r.pictures.push(Picture { id: x, at: gs.ctm }) }
+        return
+    }
+    if depth >= 16 || !entry_is(data, mut doc, x, "Subtype", "Form") { return }
+    let inner = gs
+    if entry(data, mut doc, x, "Matrix") is .Some(m) {
+        let v: Vec<f64> = []
+        for it in items_of(doc, m) { v.push(number(data, mut doc, it) ?? 0.0) }
+        if v.len() == 6 { inner.ctm = mul(Mat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }, gs.ctm) }
+    }
+    let own: Option<pdf.ObjId> = match entry(data, mut doc, x, "Resources") { .Some(o) => .Some(o), .None => res }
+    let bytes = stream_bytes(data, mut doc, x)?
+    run(data, mut doc, mut r, bytes.view_of(), own, inner, depth + 1)?
+}
+
+/// Shows the strings among `args`; numbers between them move the pen.
+fn show_all(mut r: Reader, gs: State, mut tm: Mat, args: Vec<Tok>, pool: [u8]) {
+    if gs.font == NO_FONT { return }
+    for t in args {
+        match t {
+            .Str { start, len } => show(mut r, gs, mut tm, pool[start..(start + len)]),
+            .Num(v) => { tm = shift(tm, 0.0 - v / 1000.0 * gs.size * gs.stretch, 0.0) },
+            _ => {},
+        }
+    }
+}
+
+fn show(mut r: Reader, gs: State, mut tm: Mat, s: [u8]) {
+    let m = mul(tm, gs.ctm)
+    let sign: f64 = if gs.size < 0.0 { -1.0 } else { 1.0 }
+    let along = (m.a * m.a + m.b * m.b).sqrt()
+    let up = (m.c * m.c + m.d * m.d).sqrt()
+    let size = gs.size.abs() * up
+    let right = m.a * sign
+    let above = m.b * sign
+    let dir: u8 = if right.abs() >= above.abs() { if right >= 0.0 { 0 } else { 2 } } else if above > 0.0 { 1 } else { 3 }
+    // Where the baseline starts, turned to read left to right.
+    let ex = m.e + gs.rise * m.c
+    let ey = m.f + gs.rise * m.d
+    let x = if dir == 0 { ex } else if dir == 1 { ey } else if dir == 2 { 0.0 - ex } else { 0.0 - ey }
+    let y = if dir == 0 { ey } else if dir == 1 { 0.0 - ex } else if dir == 2 { 0.0 - ey } else { ex }
+    let moved: f64 = 0.0
+    let i: u64 = 0
+    while i < s.len() {
+        let (code, n) = next_code(r.fonts[gs.font], s, i)
+        i += n
+        let w = code_width(r.fonts[gs.font], code) * gs.size * gs.stretch
+        let ch = code_char(r.fonts[gs.font], code)
+        let flags = r.fonts[gs.font].flags
+        r.fonts[gs.font].used += 1
+        let extra = gs.char_gap * gs.stretch
+        let x0 = x + moved * along * sign
+        // A little letter spacing belongs to the letter, so it isn't read as a gap.
+        let x1 = x0 + (w + if extra * sign > 0.0 { extra } else { 0.0 }) * along * sign
+        if ch >= SEQ {
+            let at = ((ch - SEQ) >> 6).to_u64()
+            let count = ((ch - SEQ) & 63).to_u64()
+            let step = (x1 - x0) / count.to_f64()
+            let parts: Vec<u32> = []
+            for k in 0..count { parts.push(r.fonts[gs.font].seqs[at + k]) }
+            if is_rtl(parts[0]) {
+                let turned: Vec<u32> = []
+                push_visual(mut turned, parts)
+                parts = move turned
+            }
+            for k in 0..count {
+                let c = parts[k]
+                let left = x0 + step * k.to_f64()
+                r.glyphs.push(Glyph { x0: left, x1: left + step, y, size, ch: c, dir, flags })
+            }
+        } else if ch != 0 { r.glyphs.push(Glyph { x0, x1, y, size, ch, dir, flags }) } else {
+            // Kept as a mark: alone before some text it is a bullet, elsewhere it is dropped.
+            r.glyphs.push(Glyph { x0, x1, y, size, ch: UNKNOWN, dir, flags })
+            r.unknown += 1
+            r.fonts[gs.font].unknown += 1
+        }
+        moved += w + extra
+        if n == 1 && code == 32 { moved += gs.word_gap * gs.stretch }
+    }
+    tm = shift(tm, moved, 0.0)
+}

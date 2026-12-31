@@ -139,7 +139,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         if help_flag(name) && std.sys.Env.arg(2) is .None {
             return show_help(command)?
         }
-        if command is "browser" | "scrape" | "map" | "crawl" | "agent" | "playground" { return adapter()? }
+        if command is "browser" | "scrape" | "map" | "crawl" | "agent" | "playground" | "pdf" { return adapter()? }
         if command == "shell" {
             let .Some(opts) = startup(1, true, false) else {
                 std.sys.Stdio.eprintln("expected shell [--ttl TIME] [--languages LIST|none] [--browser]")
@@ -158,6 +158,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             // 16 MiB document + 20 MiB assets in base64, plus control messages.
             let _ = Native.input(15, 50)
             provide { Local } { return command_args(1, true) }
+        }
+        if command == "__pdf" {
+            if Native.configure(32) != 0 { return 125 }
+            if name == "check" { return 0 }
+            let seconds = std.num.parse_i32(name) ?? 0
+            if seconds < 1 || seconds > 600 { return 64 }
+            let _ = Native.input(seconds, 33)
+            provide { Local } { return command_args(2, true) }
         }
         if command == "read" || command == "write" {
             let file = std.sys.Env.arg(2) ?? ""

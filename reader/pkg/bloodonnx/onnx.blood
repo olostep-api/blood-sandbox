@@ -1,0 +1,508 @@
+namespace bloodonnx
+
+/// A malformed ONNX file.
+pub struct ParseError {
+    pub message: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AttrKind {
+    Int,
+    Float,
+    Str,
+    Ints,
+    Floats,
+    Other,
+}
+
+pub struct Attr {
+    pub name: str,
+    pub kind: AttrKind,
+    pub i: i64,
+    pub f: f32,
+    pub s: str,
+    pub ints: Vec<i64>,
+    pub floats: Vec<f32>,
+}
+
+pub struct Node {
+    pub op: str,
+    pub name: str,
+    pub inputs: Vec<str>,
+    pub outputs: Vec<str>,
+    pub attrs: Vec<Attr>,
+}
+
+pub struct Init {
+    pub name: str,
+    pub dtype: i32,
+    pub dims: Vec<u64>,
+    pub f: Vec<f32>,
+    pub i: Vec<i64>,
+}
+
+pub struct ValueInfo {
+    pub name: str,
+    pub elem_type: i32,
+    pub dims: Vec<i64>,
+}
+
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub inputs: Vec<ValueInfo>,
+    pub outputs: Vec<ValueInfo>,
+    pub inits: Vec<Init>,
+}
+
+pub struct Model {
+    pub ir_version: i64,
+    pub opset: i64,
+    pub graph: Graph,
+}
+
+@derive(Copy)
+struct Reader {
+    data: [u8],
+    pos: u64,
+    end: u64,
+}
+
+fn perr(move m: str) -> ParseError {
+    ParseError { message: m }
+}
+
+fn need(r: Reader, n: u64) fails { ParseError } {
+    if n > r.end || r.pos > r.end - n {
+        fail perr("truncated protobuf at byte ${r.pos}")
+    }
+}
+
+fn rd_varint(mut r: Reader) -> u64 fails { ParseError } {
+    let result = 0u64
+    let shift = 0u32
+    let i = 0u64
+    while i < 10u64 {
+        need(r, 1u64)?
+        let b = r.data[r.pos]
+        r.pos += 1u64
+        if shift < 64u32 {
+            result |= (b & 0x7Fu8).to_u64() << shift
+        }
+        if (b & 0x80u8) == 0u8 { return result }
+        shift += 7u32
+        i += 1u64
+    }
+    fail perr("varint is too long")
+}
+
+fn bits_i64(raw: u64) -> i64 {
+    if raw > 0x7FFFFFFFFFFFFFFFu64 {
+        (0i64 - 1i64) - ((0xFFFFFFFFFFFFFFFFu64 - raw).to_i64())
+    } else {
+        raw.to_i64()
+    }
+}
+
+fn rd_str(mut r: Reader) -> str fails { ParseError } {
+    let len = rd_varint(mut r)?
+    need(r, len)?
+    let s = std.text.from_utf8_lossy(r.data[r.pos..r.pos + len])
+    r.pos += len
+    s
+}
+
+fn rd_f32(mut r: Reader) -> f32 fails { ParseError } {
+    need(r, 4u64)?
+    let v = std.f32.from_bits(std.bytes.load_u32_le(r.data, r.pos))
+    r.pos += 4u64
+    v
+}
+
+fn rd_f64(mut r: Reader) -> f64 fails { ParseError } {
+    need(r, 8u64)?
+    let v = std.f64.from_bits(std.bytes.load_u64_le(r.data, r.pos))
+    r.pos += 8u64
+    v
+}
+
+fn skip(mut r: Reader, wire: u8) fails { ParseError } {
+    if wire == 0u8 {
+        let _ = rd_varint(mut r)?
+    } else if wire == 1u8 {
+        need(r, 8u64)?
+        r.pos += 8u64
+    } else if wire == 2u8 {
+        let len = rd_varint(mut r)?
+        need(r, len)?
+        r.pos += len
+    } else if wire == 5u8 {
+        need(r, 4u64)?
+        r.pos += 4u64
+    } else {
+        fail perr("unsupported protobuf wire type $wire")
+    }
+}
+
+fn sub_reader(r: Reader, start: u64, end: u64) -> Reader {
+    Reader { data: r.data, pos: start, end }
+}
+
+fn rd_span(mut r: Reader) -> (u64, u64) fails { ParseError } {
+    let len = rd_varint(mut r)?
+    need(r, len)?
+    let start = r.pos
+    r.pos += len
+    (start, r.pos)
+}
+
+fn parse_attr(data: [u8], start: u64, end: u64) -> Attr fails { ParseError } {
+    let r = sub_reader(Reader { data, pos: start, end }, start, end)
+    let attr = Attr { name: "".clone(), kind: .Other, i: 0i64, f: 0.0f32, s: "".clone(), ints: Vec.new(), floats: Vec.new() }
+    while r.pos < r.end {
+        let key = rd_varint(mut r)?
+        let field = key >> 3u32
+        let wire = (key & 7u64).to_u8()
+        if field == 1u64 && wire == 2u8 {
+            attr.name = rd_str(mut r)?
+        } else if field == 2u64 && wire == 5u8 {
+            attr.f = rd_f32(mut r)?
+            attr.kind = .Float
+        } else if field == 3u64 && wire == 0u8 {
+            attr.i = bits_i64(rd_varint(mut r)?)
+            attr.kind = .Int
+        } else if field == 4u64 && wire == 2u8 {
+            attr.s = rd_str(mut r)?
+            attr.kind = .Str
+        } else if field == 7u64 {
+            attr.kind = .Floats
+            if wire == 2u8 {
+                let (s, e) = rd_span(mut r)?
+                let sr = sub_reader(r, s, e)
+                while sr.pos < sr.end { attr.floats.push(rd_f32(mut sr)?) }
+            } else if wire == 5u8 {
+                attr.floats.push(rd_f32(mut r)?)
+            } else { skip(mut r, wire)? }
+        } else if field == 8u64 {
+            attr.kind = .Ints
+            if wire == 2u8 {
+                let (s, e) = rd_span(mut r)?
+                let sr = sub_reader(r, s, e)
+                while sr.pos < sr.end { attr.ints.push(bits_i64(rd_varint(mut sr)?)) }
+            } else if wire == 0u8 {
+                attr.ints.push(bits_i64(rd_varint(mut r)?))
+            } else { skip(mut r, wire)? }
+        } else {
+            skip(mut r, wire)?
+        }
+    }
+    attr
+}
+
+fn parse_node(data: [u8], start: u64, end: u64) -> Node fails { ParseError } {
+    let r = sub_reader(Reader { data, pos: start, end }, start, end)
+    let node = Node { op: "".clone(), name: "".clone(), inputs: Vec.new(), outputs: Vec.new(), attrs: Vec.new() }
+    while r.pos < r.end {
+        let key = rd_varint(mut r)?
+        let field = key >> 3u32
+        let wire = (key & 7u64).to_u8()
+        if field == 1u64 && wire == 2u8 {
+            node.inputs.push(rd_str(mut r)?)
+        } else if field == 2u64 && wire == 2u8 {
+            node.outputs.push(rd_str(mut r)?)
+        } else if field == 3u64 && wire == 2u8 {
+            node.name = rd_str(mut r)?
+        } else if field == 4u64 && wire == 2u8 {
+            node.op = rd_str(mut r)?
+        } else if field == 5u64 && wire == 2u8 {
+            let (s, e) = rd_span(mut r)?
+            node.attrs.push(parse_attr(data, s, e)?)
+        } else {
+            skip(mut r, wire)?
+        }
+    }
+    node
+}
+
+fn parse_tensor(data: [u8], start: u64, end: u64) -> Init fails { ParseError } {
+    let r = sub_reader(Reader { data, pos: start, end }, start, end)
+    let init = Init { name: "".clone(), dtype: 0i32, dims: Vec.new(), f: Vec.new(), i: Vec.new() }
+    let raw_start = 0u64
+    let raw_len = 0u64
+    let float_vals: Vec<f32> = Vec.new()
+    let int_vals: Vec<i64> = Vec.new()
+    while r.pos < r.end {
+        let key = rd_varint(mut r)?
+        let field = key >> 3u32
+        let wire = (key & 7u64).to_u8()
+        if field == 1u64 {
+            if wire == 2u8 {
+                let (s, e) = rd_span(mut r)?
+                let sr = sub_reader(r, s, e)
+                while sr.pos < sr.end { init.dims.push(rd_varint(mut sr)?) }
+            } else if wire == 0u8 {
+                init.dims.push(rd_varint(mut r)?)
+            } else { skip(mut r, wire)? }
+        } else if field == 2u64 && wire == 0u8 {
+            init.dtype = rd_varint(mut r)?.to_i32()
+        } else if field == 4u64 {
+            if wire == 2u8 {
+                let (s, e) = rd_span(mut r)?
+                let sr = sub_reader(r, s, e)
+                while sr.pos < sr.end { float_vals.push(rd_f32(mut sr)?) }
+            } else if wire == 5u8 {
+                float_vals.push(rd_f32(mut r)?)
+            } else { skip(mut r, wire)? }
+        } else if field == 5u64 {
+            if wire == 2u8 {
+                let (s, e) = rd_span(mut r)?
+                let sr = sub_reader(r, s, e)
+                while sr.pos < sr.end { int_vals.push(bits_i64(rd_varint(mut sr)?)) }
+            } else if wire == 0u8 {
+                int_vals.push(bits_i64(rd_varint(mut r)?))
+            } else { skip(mut r, wire)? }
+        } else if field == 7u64 {
+            if wire == 2u8 {
+                let (s, e) = rd_span(mut r)?
+                let sr = sub_reader(r, s, e)
+                while sr.pos < sr.end { int_vals.push(bits_i64(rd_varint(mut sr)?)) }
+            } else if wire == 0u8 {
+                int_vals.push(bits_i64(rd_varint(mut r)?))
+            } else { skip(mut r, wire)? }
+        } else if field == 8u64 && wire == 2u8 {
+            init.name = rd_str(mut r)?
+        } else if field == 9u64 && wire == 2u8 {
+            let (s, e) = rd_span(mut r)?
+            raw_start = s
+            raw_len = e - s
+        } else if field == 13u64 {
+            // external_data is not supported: refuse later if present.
+            if wire == 2u8 { let _ = rd_span(mut r)? } else { skip(mut r, wire)? }
+            fail perr("external tensor data is not supported")
+        } else {
+            skip(mut r, wire)?
+        }
+    }
+    let n = numel(init.dims.view_of())
+    if init.dtype == 1i32 {
+        init.f = Vec.with_capacity(n)
+        if raw_len > 0u64 {
+            if raw_len != n * 4u64 { fail perr("float raw_data length mismatch for ${init.name}") }
+            let k = 0u64
+            while k < n {
+                init.f.push(std.f32.from_bits(std.bytes.load_u32_le(data, raw_start + k * 4u64)))
+                k += 1u64
+            }
+        } else {
+            if float_vals.len() != n { fail perr("float_data length mismatch for ${init.name}") }
+            for v in float_vals { init.f.push(v) }
+        }
+    } else if init.dtype == 7i32 || init.dtype == 6i32 {
+        init.i = Vec.with_capacity(n)
+        if raw_len > 0u64 {
+            if init.dtype == 7i32 {
+                if raw_len != n * 8u64 { fail perr("int64 raw_data length mismatch for ${init.name}") }
+                let k = 0u64
+                while k < n {
+                    init.i.push(std.bytes.load_i64_le(data, raw_start + k * 8u64))
+                    k += 1u64
+                }
+            } else {
+                if raw_len != n * 4u64 { fail perr("int32 raw_data length mismatch for ${init.name}") }
+                let k = 0u64
+                while k < n {
+                    init.i.push(std.bytes.load_i32_le(data, raw_start + k * 4u64).to_i64())
+                    k += 1u64
+                }
+            }
+        } else {
+            if int_vals.len() != n { fail perr("int_data length mismatch for ${init.name}") }
+            for v in int_vals { init.i.push(v) }
+        }
+    } else {
+        fail perr("unsupported initializer dtype ${init.dtype} for ${init.name}")
+    }
+    init
+}
+
+fn parse_shape(data: [u8], start: u64, end: u64) -> Vec<i64> fails { ParseError } {
+    let r = sub_reader(Reader { data, pos: start, end }, start, end)
+    let dims: Vec<i64> = Vec.new()
+    while r.pos < r.end {
+        let key = rd_varint(mut r)?
+        let field = key >> 3u32
+        let wire = (key & 7u64).to_u8()
+        if field == 1u64 && wire == 2u8 {
+            let (s, e) = rd_span(mut r)?
+            let dr = sub_reader(r, s, e)
+            let d = -1i64
+            let got = false
+            while dr.pos < dr.end {
+                let k2 = rd_varint(mut dr)?
+                let f2 = k2 >> 3u32
+                let w2 = (k2 & 7u64).to_u8()
+                if f2 == 1u64 && w2 == 0u8 {
+                    d = bits_i64(rd_varint(mut dr)?)
+                    got = true
+                } else if f2 == 2u64 && w2 == 2u8 {
+                    let _ = rd_str(mut dr)?
+                    d = -1i64
+                    got = true
+                } else { skip(mut dr, w2)? }
+            }
+            if !got { d = -1i64 }
+            dims.push(d)
+        } else { skip(mut r, wire)? }
+    }
+    dims
+}
+
+fn parse_value_info(data: [u8], start: u64, end: u64) -> ValueInfo fails { ParseError } {
+    let r = sub_reader(Reader { data, pos: start, end }, start, end)
+    let vi = ValueInfo { name: "".clone(), elem_type: 0i32, dims: Vec.new() }
+    while r.pos < r.end {
+        let key = rd_varint(mut r)?
+        let field = key >> 3u32
+        let wire = (key & 7u64).to_u8()
+        if field == 1u64 && wire == 2u8 {
+            vi.name = rd_str(mut r)?
+        } else if field == 2u64 && wire == 2u8 {
+            let (s, e) = rd_span(mut r)?
+            let tr = sub_reader(r, s, e)
+            while tr.pos < tr.end {
+                let k2 = rd_varint(mut tr)?
+                let f2 = k2 >> 3u32
+                let w2 = (k2 & 7u64).to_u8()
+                if f2 == 1u64 && w2 == 2u8 {
+                    let (s2, e2) = rd_span(mut tr)?
+                    let tt = sub_reader(r, s2, e2)
+                    while tt.pos < tt.end {
+                        let k3 = rd_varint(mut tt)?
+                        let f3 = k3 >> 3u32
+                        let w3 = (k3 & 7u64).to_u8()
+                        if f3 == 1u64 && w3 == 0u8 {
+                            vi.elem_type = rd_varint(mut tt)?.to_i32()
+                        } else if f3 == 2u64 && w3 == 2u8 {
+                            let (s3, e3) = rd_span(mut tt)?
+                            vi.dims = parse_shape(data, s3, e3)?
+                        } else { skip(mut tt, w3)? }
+                    }
+                } else { skip(mut tr, w2)? }
+            }
+        } else { skip(mut r, wire)? }
+    }
+    vi
+}
+
+fn parse_graph(data: [u8], start: u64, end: u64) -> Graph fails { ParseError } {
+    let r = sub_reader(Reader { data, pos: start, end }, start, end)
+    let g = Graph { nodes: Vec.new(), inputs: Vec.new(), outputs: Vec.new(), inits: Vec.new() }
+    while r.pos < r.end {
+        let key = rd_varint(mut r)?
+        let field = key >> 3u32
+        let wire = (key & 7u64).to_u8()
+        if field == 1u64 && wire == 2u8 {
+            let (s, e) = rd_span(mut r)?
+            g.nodes.push(parse_node(data, s, e)?)
+        } else if field == 5u64 && wire == 2u8 {
+            let (s, e) = rd_span(mut r)?
+            g.inits.push(parse_tensor(data, s, e)?)
+        } else if field == 11u64 && wire == 2u8 {
+            let (s, e) = rd_span(mut r)?
+            g.inputs.push(parse_value_info(data, s, e)?)
+        } else if field == 12u64 && wire == 2u8 {
+            let (s, e) = rd_span(mut r)?
+            g.outputs.push(parse_value_info(data, s, e)?)
+        } else {
+            skip(mut r, wire)?
+        }
+    }
+    g
+}
+
+fn parse_opset(data: [u8], start: u64, end: u64) -> (str, i64) fails { ParseError } {
+    let r = sub_reader(Reader { data, pos: start, end }, start, end)
+    let domain = "".clone()
+    let version = 0i64
+    while r.pos < r.end {
+        let key = rd_varint(mut r)?
+        let field = key >> 3u32
+        let wire = (key & 7u64).to_u8()
+        if field == 1u64 && wire == 2u8 {
+            domain = rd_str(mut r)?
+        } else if field == 2u64 && wire == 0u8 {
+            version = bits_i64(rd_varint(mut r)?)
+        } else { skip(mut r, wire)? }
+    }
+    (domain, version)
+}
+
+/// Parse an ONNX ModelProto from bytes.
+pub fn parse_model(data: [u8]) -> Model fails { ParseError } {
+    let r = Reader { data, pos: 0u64, end: data.len() }
+    let ir = 0i64
+    let opset = 0i64
+    let g = Graph { nodes: Vec.new(), inputs: Vec.new(), outputs: Vec.new(), inits: Vec.new() }
+    let have_graph = false
+    while r.pos < r.end {
+        let key = rd_varint(mut r)?
+        let field = key >> 3u32
+        let wire = (key & 7u64).to_u8()
+        if field == 1u64 && wire == 0u8 {
+            ir = bits_i64(rd_varint(mut r)?)
+        } else if field == 7u64 && wire == 2u8 {
+            let (s, e) = rd_span(mut r)?
+            g = parse_graph(data, s, e)?
+            have_graph = true
+        } else if field == 8u64 && wire == 2u8 {
+            let (s, e) = rd_span(mut r)?
+            let (dom, ver) = parse_opset(data, s, e)?
+            if dom.is_empty() { opset = ver }
+        } else {
+            skip(mut r, wire)?
+        }
+    }
+    if !have_graph { fail perr("model has no graph") }
+    Model { ir_version: ir, opset, graph: g }
+}
+
+pub fn Node.attr(n: Node, name: str) -> Option<view Attr> {
+    for a in n.attrs {
+        if a.name == name { return .Some(a) }
+    }
+    .None
+}
+
+pub fn Node.int_attr(n: Node, name: str, default: i64) -> i64 {
+    match n.attr(name) {
+        .Some(a) => a.i,
+        .None => default,
+    }
+}
+
+pub fn Node.float_attr(n: Node, name: str, default: f32) -> f32 {
+    match n.attr(name) {
+        .Some(a) => a.f,
+        .None => default,
+    }
+}
+
+pub fn Node.str_attr(n: Node, name: str, default: str) -> str {
+    match n.attr(name) {
+        .Some(a) => a.s.clone(),
+        .None => default.clone(),
+    }
+}
+
+pub fn Node.ints_attr(n: Node, name: str) -> Option<Vec<i64>> {
+    match n.attr(name) {
+        .Some(a) => .Some(a.ints.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Node.has_attr(n: Node, name: str) -> bool {
+    match n.attr(name) {
+        .Some(_) => true,
+        .None => false,
+    }
+}

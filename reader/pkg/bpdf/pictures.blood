@@ -1,0 +1,236 @@
+/// Pictures in a PDF as grey pixels, for pages that are scans.
+namespace bpdf
+
+/// Grey pixels, row by row from the top. 0 is black.
+pub struct Gray { pub w: u64, pub h: u64, pub px: Vec<u8> }
+
+/// A picture drawn on a page and where: `at` maps the unit square to points.
+@derive(Copy)
+pub struct Picture { pub id: pdf.ObjId, pub at: Mat }
+
+/// A page as one picture. Pixel (x, y) is at `left + x / scale`, `top - y / scale` in points.
+pub struct PagePicture { pub gray: Gray, pub left: f64, pub top: f64, pub scale: f64 }
+
+const MAX_SIDE: u64 = 12_000
+
+priv fn last_filter(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> str {
+    let .Some(f) = entry(data, mut doc, id, "Filter") else { return "" }
+    match pdf.arena_get(doc.arena, f) {
+        .Name(_) => name_text(data, doc, f),
+        .Array { .. } => {
+            let last = ""
+            for it in items_of(doc, f) { if resolve(data, mut doc, it) is .Some(r) { last = name_text(data, doc, r) } }
+            last
+        },
+        _ => "",
+    }
+}
+
+/// A setting of the last filter, such as /K of the fax filter.
+priv fn filter_setting(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> {
+    let .Some(p) = entry(data, mut doc, id, "DecodeParms") else { return .None }
+    let dict = p
+    if pdf.arena_get(doc.arena, p) is .Array { .. } {
+        let items = items_of(doc, p)
+        if items.len() == 0 { return .None }
+        let .Some(d) = resolve(data, mut doc, items[items.len() - 1]) else { return .None }
+        dict = d
+    }
+    entry(data, mut doc, dict, key)
+}
+
+priv fn filter_number(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, key: [u8], other: f64) -> f64 {
+    let .Some(v) = filter_setting(data, mut doc, id, key) else { return other }
+    number(data, mut doc, v) ?? other
+}
+
+priv fn is_true(doc: pdf.Doc, id: Option<pdf.ObjId>) -> bool {
+    if id is .Some(i) { if pdf.arena_get(doc.arena, i) is .Bool(b) { return b } }
+    false
+}
+
+/// How many values a pixel has in this colour space, and the grey of each entry of its palette.
+priv fn colour_space(data: [u8], mut doc: pdf.Doc, id: Option<pdf.ObjId>, depth: u64) -> (u64, Vec<u8>) {
+    let .Some(cs) = id else { return (1, []) }
+    if depth > 4 { return (1, []) }
+    match pdf.arena_get(doc.arena, cs) {
+        .Name(_) => {
+            let n = name_text(data, doc, cs)
+            if n == "DeviceRGB" || n == "RGB" || n == "CalRGB" { (3, []) } else if n == "DeviceCMYK" || n == "CMYK" { (4, []) } else { (1, []) }
+        },
+        .Array { .. } => {
+            let items = items_of(doc, cs)
+            if items.len() < 2 { return (1, []) }
+            let kind = if resolve(data, mut doc, items[0]) is .Some(k) { name_text(data, doc, k) } else { "" }
+            if kind == "ICCBased" {
+                let n: f64 = if resolve(data, mut doc, items[1]) is .Some(s) { entry_num(data, mut doc, s, "N", 3.0) } else { 3.0 }
+                (if n == 1.0 { 1 } else if n == 4.0 { 4 } else { 3 }, [])
+            } else if kind == "CalRGB" || kind == "Lab" { (3, []) }
+            else if (kind == "Indexed" || kind == "I") && items.len() >= 4 {
+                let base = resolve(data, mut doc, items[1])
+                let (n, _) = colour_space(data, mut doc, base, depth + 1)
+                let .Some(t) = resolve(data, mut doc, items[3]) else { return (1, []) }
+                let table: Vec<u8> = if pdf.arena_get(doc.arena, t) is .Stream { .. } { stream_bytes(data, mut doc, t) catch { _ => [] } } else { string_bytes(data, doc, t) }
+                let greys: Vec<u8> = []
+                let at: u64 = 0
+                while at + n <= table.len() && greys.len() < 256 {
+                    greys.push(grey_of(table.view_of(), at, n))
+                    at += n
+                }
+                (1, move greys)
+            } else if kind == "DeviceN" { (items_of(doc, items[1]).len(), []) } else { (1, []) }
+        },
+        _ => (1, []),
+    }
+}
+
+priv fn grey_of(d: [u8], at: u64, n: u64) -> u8 {
+    if n == 3 { ((d[at].to_u32() * 77 + d[at + 1].to_u32() * 150 + d[at + 2].to_u32() * 29) >> 8).to_u8() }
+    else if n == 4 {
+        let light = 255 - (d[at].to_u32() * 77 + d[at + 1].to_u32() * 150 + d[at + 2].to_u32() * 29 >> 8)
+        (light * (255 - d[at + 3].to_u32()) / 255).to_u8()
+    } else { d[at] }
+}
+
+/// The bytes of a string object.
+priv fn string_bytes(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    if pdf.arena_get(doc.arena, id) is .Str(sp) { pdf.push_span(mut b, data, doc.arena.pool(), doc.objstm_pool.view_of(), sp) }
+    let out: Vec<u8> = []
+    out.push_bytes(b.view_of())
+    out
+}
+
+/// The picture as grey pixels. None: a kind of picture that isn't read yet, or a broken one.
+pub fn load_picture(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<Gray> {
+    let w = entry_num(data, mut doc, id, "Width", 0.0).to_u64()
+    let h = entry_num(data, mut doc, id, "Height", 0.0).to_u64()
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE { return .None }
+    let mask_id = entry(data, mut doc, id, "ImageMask")
+    let mask = is_true(doc, mask_id)
+    let filter = last_filter(data, mut doc, id)
+    // Whether the largest value stands for black.
+    let flip = false
+    if entry(data, mut doc, id, "Decode") is .Some(d) {
+        let v = items_of(doc, d)
+        if v.len() >= 2 { flip = (number(data, mut doc, v[0]) ?? 0.0) > (number(data, mut doc, v[1]) ?? 1.0) }
+    }
+    if filter == "CCITTFaxDecode" || filter == "CCF" {
+        let k = filter_number(data, mut doc, id, "K", 0.0)
+        let cols = filter_number(data, mut doc, id, "Columns", 1728.0)
+        let align_id = filter_setting(data, mut doc, id, "EncodedByteAlign")
+        let align = is_true(doc, align_id)
+        let black_id = filter_setting(data, mut doc, id, "BlackIs1")
+        let black_high = is_true(doc, black_id)
+        let raw = raw_stream(data, doc, id)
+        let g = read_fax(raw, k, cols.to_u64(), h, align)
+        // The fax reader gives black as 0. BlackIs1 and Decode each turn that round.
+        if black_high != flip { for i in 0..g.px.len() { g.px[i] = 255 - g.px[i] } }
+        return if g.w == w { .Some(g) } else { .None }
+    }
+    if filter == "DCTDecode" || filter == "DCT" {
+        let d = stream_bytes(data, mut doc, id) catch { _ => return .None }
+        let g = read_jpeg(d.view_of())?
+        if flip { for i in 0..g.px.len() { g.px[i] = 255 - g.px[i] } }
+        return .Some(g)
+    }
+    if filter == "JPXDecode" || filter == "JBIG2Decode" { return .None }
+    let bits = if mask { 1 } else { entry_num(data, mut doc, id, "BitsPerComponent", 8.0).to_u64() }
+    if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 { return .None }
+    let space: Option<pdf.ObjId> = if mask { .None } else { entry(data, mut doc, id, "ColorSpace") }
+    let (n, greys) = colour_space(data, mut doc, space, 0)
+    if n == 0 || n > 32 { return .None }
+    let d = stream_bytes(data, mut doc, id) catch { _ => return .None }
+    let row = (w * n * bits + 7) / 8
+    let px: Vec<u8> = Vec.filled(w * h, 255)
+    let top = (1u32 << std.num.min(bits.to_u32(), 8)) - 1
+    for y in 0..h {
+        let from = y * row
+        if from + row > d.len() { break }
+        if bits == 8 {
+            if n == 1 && greys.len() == 0 { for x in 0..w { px[y * w + x] = d[from + x] } }
+            else if greys.len() > 0 { for x in 0..w { let v = d[from + x].to_u64(); px[y * w + x] = if v < greys.len() { greys[v] } else { 0 } } }
+            else { for x in 0..w { px[y * w + x] = grey_of(d.view_of(), from + x * n, n) } }
+        } else if bits == 16 { for x in 0..w { px[y * w + x] = d[from + x * n * 2] } }
+        else {
+            for x in 0..w {
+                let bit = x * n * bits
+                let v = (d[from + bit / 8].to_u32() >> (8 - bits - bit % 8).to_u32()) & top
+                px[y * w + x] = if greys.len() > 0 { if v.to_u64() < greys.len() { greys[v.to_u64()] } else { 0 } } else { (v * 255 / top).to_u8() }
+            }
+        }
+    }
+    if flip && greys.len() == 0 { for i in 0..px.len() { px[i] = 255 - px[i] } }
+    .Some(Gray { w, h, px: move px })
+}
+
+/// A JPEG as grey, with Blood's own decoder.
+fn read_jpeg(d: [u8]) -> Option<Gray> {
+    let m = image.jpeg_decode_with(d, image.Caps { max_pixels: 60_000_000 }, image.JpegOptions {}) catch { _ => return .None }
+    let n = m.w.to_u64() * m.h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { px.push(grey_of(m.pixels.view_of(), i * 4, 3)) }
+    .Some(Gray { w: m.w.to_u64(), h: m.h.to_u64(), px: move px })
+}
+
+priv fn raw_stream(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> [u8] {
+    if pdf.arena_get(doc.arena, id) is .Stream { data_src: .Main, data_start, data_len, .. } { return data[data_start..(data_start + data_len)] }
+    data[0..0]
+}
+
+/// The pictures of a page put together as it looks. None if there are none or some can't be read.
+pub fn page_picture(data: [u8], mut doc: pdf.Doc, pictures: Vec<Picture>) -> Option<PagePicture> {
+    let left: f64 = 1.0e9
+    let right: f64 = -1.0e9
+    let low: f64 = 1.0e9
+    let top: f64 = -1.0e9
+    let scale: f64 = 0.0
+    let loaded: Vec<(Gray, Mat)> = []
+    for p in pictures {
+        let m = p.at
+        // Logos and signatures aren't what makes a page a scan.
+        let wide = (m.a * m.a + m.b * m.b).sqrt()
+        let tall = (m.c * m.c + m.d * m.d).sqrt()
+        if wide < 20.0 || tall < 4.0 { continue }
+        let .Some(g) = load_picture(data, mut doc, p.id) else { return .None }
+        for (u, v) in [(0.0f64, 0.0f64), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let x = m.a * u + m.c * v + m.e
+            let y = m.b * u + m.d * v + m.f
+            if x < left { left = x }
+            if x > right { right = x }
+            if y < low { low = y }
+            if y > top { top = y }
+        }
+        if g.w.to_f64() / wide > scale { scale = g.w.to_f64() / wide }
+        loaded.push((move g, m))
+    }
+    if loaded.len() == 0 { return .None }
+    let most = 6000.0 / std.f64.max(right - left, top - low)
+    if scale > most { scale = most }
+    if loaded.len() == 1 {
+        let m = loaded[0].1
+        if m.b.abs() < 0.01 && m.c.abs() < 0.01 && m.a > 0.0 && m.d > 0.0 && (m.d * scale - loaded[0].0.h.to_f64()).abs() < 2.0 {
+            let g = Gray { w: loaded[0].0.w, h: loaded[0].0.h, px: loaded[0].0.px.clone() }
+            return .Some(PagePicture { gray: move g, left, top, scale })
+        }
+    }
+    let w = std.num.max(((right - left) * scale + 0.5).to_u64(), 1)
+    let h = std.num.max(((top - low) * scale + 0.5).to_u64(), 1)
+    let px: Vec<u8> = Vec.filled(w * h, 255)
+    for (g, m) in loaded {
+        let det = m.a * m.d - m.b * m.c
+        if det.abs() < 1.0e-9 { continue }
+        for y in 0..h {
+            let py = top - (y.to_f64() + 0.5) / scale - m.f
+            for x in 0..w {
+                let qx = left + (x.to_f64() + 0.5) / scale - m.e
+                let u = (qx * m.d - py * m.c) / det
+                let v = (py * m.a - qx * m.b) / det
+                if u < 0.0 || v < 0.0 || u >= 1.0 || v >= 1.0 { continue }
+                let c = g.px[std.num.min(((1.0 - v) * g.h.to_f64()).to_u64(), g.h - 1) * g.w + (u * g.w.to_f64()).to_u64()]
+                if c < px[y * w + x] { px[y * w + x] = c }
+            }
+        }
+    }
+    .Some(PagePicture { gray: Gray { w, h, px: move px }, left, top, scale })
+}

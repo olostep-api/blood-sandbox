@@ -1,0 +1,179 @@
+/// Right-to-left writing (Arabic, Hebrew, Persian): PDFs keep it as it looks on the page, from
+/// left to right. This puts it back in the order it is read.
+namespace bpdf
+
+/// Vowel signs and points, which sit on the letter before them.
+pub fn is_mark(c: u32) -> bool {
+    if c < 0x591 || c > 0x8FF { return false }
+    (c <= 0x5BD) || c == 0x5BF || c == 0x5C1 || c == 0x5C2 || c == 0x5C4 || c == 0x5C5 || c == 0x5C7
+        || (c >= 0x610 && c <= 0x61A) || (c >= 0x64B && c <= 0x65F) || c == 0x670
+        || (c >= 0x6D6 && c <= 0x6DC) || (c >= 0x6DF && c <= 0x6E4) || c == 0x6E7 || c == 0x6E8
+        || (c >= 0x6EA && c <= 0x6ED) || c >= 0x8D3
+}
+
+pub fn is_number(c: u32) -> bool { (c >= '0' && c <= '9') || (c >= 0x660 && c <= 0x669) || (c >= 0x6F0 && c <= 0x6F9) }
+
+/// A letter of a right-to-left script.
+pub fn is_rtl(c: u32) -> bool {
+    if c < 0x590 { return false }
+    ((c <= 0x8FF) || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFC)) && !is_mark(c) && !is_number(c)
+}
+
+fn is_left(c: u32) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= 0xC0 && c < 0x590 && c != 0xD7 && c != 0xF7) || (c >= 0x900 && c < 0x2000) || (c >= 0x3040 && c < 0xD800)
+}
+
+/// Whether a page is written from right to left.
+pub fn mostly_rtl(glyphs: Vec<Glyph>) -> bool {
+    let right: u64 = 0
+    let left: u64 = 0
+    for g in glyphs { if is_rtl(g.ch) { right += 1 } else if is_left(g.ch) { left += 1 } }
+    right > left
+}
+
+const NEUTRAL: u8 = 0
+const LEFT: u8 = 1
+const NUMBER: u8 = 2
+const RIGHT: u8 = 3
+
+fn joins_numbers(c: u32, arabic: bool) -> bool { c == '.' || c == ',' || c == ':' || c == '/' || (c == '-' && !arabic) || c == 0x66B || c == 0x66C }
+fn beside_number(c: u32) -> bool { c == '%' || c == '$' || c == '+' || c == '-' || c == '#' || c == 0x20AC || c == 0xA3 || c == 0x66A }
+
+fn other_bracket(c: u32) -> u32 {
+    if c == '(' { ')' } else if c == ')' { '(' } else if c == '[' { ']' } else if c == ']' { '[' }
+    else if c == '{' { '}' } else if c == '}' { '{' } else if c == 0xAB { 0xBB } else if c == 0xBB { 0xAB } else { c }
+}
+fn opens(c: u32) -> bool { c == '(' || c == '[' || c == '{' || c == 0xAB }
+
+/// `text`, given from left to right as printed, in the order it is read. `rtl`: the page is
+/// written from right to left.
+pub fn logical(text: Vec<u32>, rtl: bool) -> Vec<u32> {
+    let any = false
+    // Next to Arabic a percent sign or minus is printed on the other side of its number.
+    let arabic = false
+    for c in text { if is_rtl(c) { any = true; if c >= 0x600 && !(c >= 0xFB1D && c < 0xFB50) { arabic = true } } }
+    if !any { return text.clone() }
+    // A letter and its marks move together: `at[i]..at[i + 1]`.
+    let at: Vec<u64> = []
+    let kind: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text[i]
+        if is_mark(c) && at.len() > 0 { continue }
+        at.push(i)
+        kind.push(if is_rtl(c) || is_mark(c) { RIGHT } else if is_number(c) { NUMBER } else if is_left(c) { LEFT } else { NEUTRAL })
+    }
+    let n = at.len()
+    at.push(text.len())
+    for i in 0..n {
+        if kind[i] != NEUTRAL { continue }
+        let c = text[at[i]]
+        let before = i > 0 && kind[i - 1] == NUMBER
+        let after = i + 1 < n && kind[i + 1] == NUMBER
+        if (before && after && joins_numbers(c, arabic)) || (!arabic && (before || after) && beside_number(c)) { kind[i] = NUMBER }
+    }
+    // 1: read from right to left. 2: a stretch inside that which is read from left to right.
+    let base: u8 = if rtl { 1 } else { 0 }
+    let level: Vec<u8> = Vec.filled(n, base)
+    let strong: u8 = base * 2 + 1
+    for i in 0..n {
+        if kind[i] == RIGHT { level[i] = 1; strong = RIGHT }
+        else if kind[i] == LEFT { level[i] = if rtl { 2 } else { 0 }; strong = LEFT }
+        else if kind[i] == NUMBER {
+            if rtl { level[i] = 2 } else if strong == RIGHT {
+                let j = i + 1
+                while j < n && kind[j] != LEFT && kind[j] != RIGHT { j += 1 }
+                if j < n && kind[j] == RIGHT { level[i] = 2 }
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < n {
+        if kind[i] != NEUTRAL { i += 1; continue }
+        let j = i
+        while j < n && kind[j] == NEUTRAL { j += 1 }
+        let l: u8 = base
+        if i > 0 && j < n {
+            if rtl { if level[i - 1] == 2 && level[j] == 2 && (kind[i - 1] == LEFT || kind[j] == LEFT) { l = 2 } }
+            else if level[i - 1] > 0 && level[j] > 0 { l = 1 }
+        }
+        for k in i..j { level[k] = l }
+        i = j
+    }
+    // Some PDFs name a bracket by its shape, others by its meaning.
+    let by_shape = true
+    for k in 0..n {
+        let c = text[at[k]]
+        if level[k] == 1 && other_bracket(c) != c { by_shape = opens(c); break }
+    }
+    let turn: Vec<u64> = []
+    for k in 0..n { turn.push(k) }
+    for low: u8 in [2u8, 1] {
+        let a: u64 = 0
+        while a < n {
+            if level[a] < low { a += 1; continue }
+            let b = a
+            while b < n && level[b] >= low { b += 1 }
+            let x = a
+            let y = b - 1
+            while x < y {
+                let t = turn[x]
+                turn[x] = turn[y]
+                turn[y] = t
+                x += 1
+                y -= 1
+            }
+            a = b
+        }
+    }
+    let out: Vec<u32> = []
+    for k in turn {
+        for p in at[k]..at[k + 1] {
+            let c = text[p]
+            out.push(if level[k] == 1 && by_shape { other_bracket(c) } else { c })
+        }
+    }
+    out
+}
+
+/// Pushes `cs`, given in reading order, as it looks from left to right.
+pub fn push_visual(mut out: Vec<u32>, cs: Vec<u32>) {
+    let end = cs.len()
+    while end > 0 {
+        let a = end - 1
+        while a > 0 && is_mark(cs[a]) { a -= 1 }
+        for k in a..end { out.push(cs[k]) }
+        end = a
+    }
+}
+
+/// Characters with stretches that were drawn letter by letter from right to left turned around.
+pub fn left_to_right(gs: Vec<Glyph>) -> Vec<Glyph> {
+    let out: Vec<Glyph> = []
+    let i: u64 = 0
+    while i < gs.len() {
+        let a = gs[i]
+        let end = i + 1
+        let letters: u64 = if is_rtl(a.ch) { 1 } else { 0 }
+        if is_rtl(a.ch) || !(is_left(a.ch) || is_number(a.ch)) {
+            while end < gs.len() {
+                let b = gs[end]
+                if b.dir != a.dir || (b.y - a.y).abs() > 1.2 * a.size { break }
+                if is_mark(b.ch) { end += 1; continue }
+                if is_left(b.ch) || is_number(b.ch) || (b.y - a.y).abs() > 0.12 * a.size || b.x0 >= a.x0 || (a.x0 - b.x1).abs() > 0.3 * a.size { break }
+                if is_rtl(b.ch) { letters += 1 }
+                a = b
+                end += 1
+            }
+        }
+        if letters < 2 { end = i + 1 }
+        let stop = end
+        while stop > i {
+            let from = stop - 1
+            while from > i && is_mark(gs[from].ch) { from -= 1 }
+            for k in from..stop { out.push(gs[k]) }
+            stop = from
+        }
+        i = end
+    }
+    out
+}

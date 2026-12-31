@@ -1,0 +1,7 @@
+/// `bpdf`: turns PDF files into clean text and Markdown, written only in Blood.
+Package {
+    name: "bpdf"
+    entry: "bpdf.main"
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    deps: [Dep { name: "pdf" }, Dep { name: "image" }, Dep { name: "bloodonnx" }]
+}

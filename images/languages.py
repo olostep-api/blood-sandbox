@@ -14,19 +14,24 @@ BLOOD = 'blood-0.0.23-linux-arm64.tar.gz'
 NODE = 'node-v22.24.0-linux-arm64.tar.xz'
 
 
-PACKS = ('base', 'blood', 'python', 'node', 'bash', 'browser')
+PACKS = ('base', 'blood', 'python', 'node', 'bash', 'browser', 'pdf')
+# Not in the installer yet: only a source build that names it gets it.
+PREVIEW = ('pdf',)
+MODEL = 'https://raw.githubusercontent.com/kishorek/hemoglyph/085bbb85f73d891a2750de787de3dccb599e2405/models/'
 
 
 def selection(value):
+    if value in ('all', 'all,pdf'):
+        return tuple(k for k in PACKS if k not in PREVIEW or value != 'all')
     names = set(value.split(','))
-    if value == 'all':
-        return PACKS
     if not names <= set(PACKS[1:]):
         raise ValueError('expected a comma-separated subset of ' + ','.join(PACKS[1:]))
     return tuple(k for k in PACKS if k == 'base' or k in names)
 
 
 def owner(name):
+    if name.startswith('blood-pdf-'):
+        return 'pdf'
     if name.startswith('blood-browser-'):
         return 'browser'
     if name.startswith('node-'):
@@ -51,6 +56,8 @@ def packages(arch='arm64'):
         yield 'blood-browser-linux-arm64.gz', '68735ad734c40b1f287fbab69e0e225f20948fc62ed1cedff243294e7f8d53a8', None
         yield BLOOD, 'd91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e', None
         yield NODE, '2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152', 'https://nodejs.org/dist/v22.24.0/' + NODE
+    yield 'blood-pdf-en.onnx', 'c3461add59bb4323ecba96a492ab75e06dda42467c9e3d0c18db5d1d21924be8', MODEL + 'en.onnx'
+    yield 'blood-pdf-en.chars.txt', 'e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6', MODEL + 'en.chars.txt'
     for entry in Path(f'images/debian-{arch}.lock').read_text().splitlines():
         digest, path = entry.split()
         yield Path(path).name, digest, 'https://deb.debian.org/debian/' + path
@@ -97,12 +104,18 @@ def include(fs, archive, prefixes, base=''):
 
 
 def install(fs, arch, selected):
+    if 'pdf' in selected:
+        # Built from reader/ in this repository, like the guest agent.
+        fs.add('bin/blood-pdf', (CACHE / ('linux' if arch == 'amd64' else '') / 'blood-pdf').read_bytes())
+        fs.add('pdf', mode=0o40755)
     for name, digest, _ in packages(arch):
         if owner(name) not in selected:
             continue
         path = CACHE / name
         verify(path, digest)
-        if owner(name) == 'browser':
+        if owner(name) == 'pdf':
+            fs.add('pdf/' + name.removeprefix('blood-pdf-'), path.read_bytes(), 0o100444)
+        elif owner(name) == 'browser':
             import gzip
             fs.add('bin/blood-browser', gzip.decompress(path.read_bytes()))
             fs.add('offline.html', Path('examples/browser/offline.html').read_bytes(), 0o100444)

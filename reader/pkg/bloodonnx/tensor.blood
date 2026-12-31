@@ -1,0 +1,72 @@
+namespace bloodonnx
+
+/// Runtime tensor data type. The OC models only need float32 and int64.
+@derive(Copy, Eq, Show)
+pub enum DType {
+    F32,
+    I64,
+}
+
+/// Dense row-major tensor. Only the active lane vector is allocated.
+pub struct Tensor {
+    pub dtype: DType,
+    pub shape: Vec<u64>,
+    pub f: Vec<f32>,
+    pub i: Vec<i64>,
+}
+
+pub fn numel(shape: [u64]) -> u64 {
+    let n = 1u64
+    for d in shape { n *= d }
+    n
+}
+
+pub fn strides_of(shape: [u64]) -> Vec<u64> {
+    let st: Vec<u64> = Vec.filled(shape.len(), 1u64)
+    let n = shape.len()
+    let acc = 1u64
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        st[k] = acc
+        acc *= shape[k]
+    }
+    st
+}
+
+pub fn zeros_f32(move shape: Vec<u64>) -> Tensor {
+    let n = numel(shape.view_of())
+    Tensor { dtype: .F32, shape, f: Vec.filled(n, 0.0f32), i: Vec.new() }
+}
+
+pub fn zeros_i64(move shape: Vec<u64>) -> Tensor {
+    let n = numel(shape.view_of())
+    Tensor { dtype: .I64, shape, f: Vec.new(), i: Vec.filled(n, 0i64) }
+}
+
+pub fn tensor_f32(move shape: Vec<u64>, move data: Vec<f32>) -> Tensor {
+    Tensor { dtype: .F32, shape, f: data, i: Vec.new() }
+}
+
+pub fn tensor_i64(move shape: Vec<u64>, move data: Vec<i64>) -> Tensor {
+    Tensor { dtype: .I64, shape, f: Vec.new(), i: data }
+}
+
+pub fn Tensor.numel_of(t: Tensor) -> u64 {
+    numel(t.shape.view_of())
+}
+
+pub fn Tensor.rank(t: Tensor) -> u64 {
+    t.shape.len()
+}
+
+pub fn Tensor.is_f32(t: Tensor) -> bool {
+    t.dtype is .F32
+}
+
+/// Copy a shape vector from a slice.
+pub fn shape_vec(shape: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(shape.len())
+    for d in shape { out.push(d) }
+    out
+}

@@ -27,6 +27,7 @@ check:
 	python3 tests/installer_guest.py
 	python3 tests/paired.py
 	/usr/bin/python3 -IS tests/snapshot.py
+	/usr/bin/python3 -IS tests/pdf.py
 ifeq ($(shell uname -s),Darwin)
 	clang $(MAC_CFLAGS) tests/macos_wait.c -o .build/test-macos-wait
 	.build/test-macos-wait
@@ -35,6 +36,29 @@ endif
 .build/agent: workspace.blood $(wildcard pkg/guest/* pkg/protocol/* pkg/native/stream.h)
 	$(BLOOD) build guest.main --target aarch64-unknown-linux-musl --emit ir -o .build/guest-ir
 	$(ZIG) cc -target aarch64-linux-musl -O2 -static -s -Wno-override-module .build/guest-ir/*.ll pkg/guest/linux.c -o $@
+
+# The PDF reader is a separate Blood workspace, cross-built like the agent.
+READER := $(shell find reader -name '*.blood')
+.build/blood-pdf: $(READER)
+	cd reader && ../$(BLOOD) build bpdf.main --target aarch64-unknown-linux-musl --emit ir -o ../.build/pdf-ir
+	$(ZIG) cc -target aarch64-linux-musl -O2 -static -s -Wno-override-module .build/pdf-ir/*.ll -o $@
+
+.PHONY: reader-check pdf-image pdf-test
+reader-check:
+	cd reader && ../$(BLOOD) check
+	cd reader && ../$(BLOOD) test bpdf
+
+pdf-image: .build/agent .build/blood-pdf
+	python3 images/languages.py --packs pdf
+	python3 images/assemble.py --packs pdf
+
+pdf-test: .build/blood-sandbox pdf-image
+	python3 tests/pdf.py --vm
+
+ifneq ($(findstring pdf,$(PACKS)),)
+image: .build/blood-pdf
+linux: $(LINUX)/blood-pdf
+endif
 
 image: .build/agent userland
 	python3 images/assemble.py --packs '$(PACKS)'
@@ -69,7 +93,7 @@ test: check acceptance browser-test full-image
 	python3 tests/relocation.py
 	python3 tests/agent.py
 
-ADAPTER := pkg/cli/snapshot.py pkg/cli/assets.py pkg/cli/markdown.py pkg/cli/page.py pkg/cli/web.py pkg/cli/crawl.py pkg/cli/agent.py pkg/cli/playground.py pkg/cli/adapter.py \
+ADAPTER := pkg/cli/snapshot.py pkg/cli/assets.py pkg/cli/markdown.py pkg/cli/page.py pkg/cli/web.py pkg/cli/crawl.py pkg/cli/pdf.py pkg/cli/agent.py pkg/cli/playground.py pkg/cli/adapter.py \
            $(wildcard examples/tour/*.blood)
 .build/adapter.inc: Makefile packaging/embed.py $(ADAPTER)
 	python3 packaging/embed.py $(ADAPTER) > $@.tmp
@@ -116,6 +140,11 @@ $(LINUX)/agent: workspace.blood $(wildcard pkg/guest/* pkg/protocol/* pkg/native
 	mkdir -p $(LINUX)
 	$(BLOOD) build guest.main --target x86_64-unknown-linux-musl --emit ir -o $(LINUX)/guest-ir
 	$(XCC) $(LINUX)/guest-ir/*.ll pkg/guest/linux.c -o $@
+
+$(LINUX)/blood-pdf: $(READER)
+	mkdir -p $(LINUX)
+	cd reader && ../$(BLOOD) build bpdf.main --target x86_64-unknown-linux-musl --emit ir -o ../$(LINUX)/pdf-ir
+	$(XCC) $(LINUX)/pdf-ir/*.ll -o $@
 
 $(LINUX)/blood-sandbox: .build/adapter.inc workspace.blood $(wildcard pkg/cli/* pkg/runtime/* pkg/protocol/* pkg/native/* pkg/firecracker/*)
 	mkdir -p $(LINUX)

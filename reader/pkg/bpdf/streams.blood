@@ -1,0 +1,276 @@
+/// Looks up objects and decodes streams, including the filters the `pdf` package leaves out
+/// (ASCII85, LZW, RunLength).
+namespace bpdf
+
+pub const MAX_STREAM: u64 = 134_217_728
+
+/// `id`, followed through references. `.None` for null, missing or damaged objects.
+pub fn resolve(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<pdf.ObjId> {
+    let r = pdf.resolve_obj(data, mut doc, id) catch { _ => return .None }
+    if pdf.arena_get(doc.arena, r) is .Null { .None } else { .Some(r) }
+}
+
+/// The dictionary's `key`, not followed. A stream answers with its own dictionary.
+pub fn entry_raw(data: [u8], doc: pdf.Doc, dict: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> {
+    let d = match pdf.arena_get(doc.arena, dict) {
+        .Stream { dict: inner, .. } => inner,
+        _ => dict,
+    }
+    if pdf.arena_get(doc.arena, d) is .Dict { .. } { pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), d, key) } else { .None }
+}
+
+/// The dictionary's `key`, followed through references.
+pub fn entry(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> {
+    match entry_raw(data, doc, dict, key) {
+        .Some(id) => resolve(data, mut doc, id),
+        .None => .None,
+    }
+}
+
+pub fn is_name(data: [u8], doc: pdf.Doc, id: pdf.ObjId, lit: [u8]) -> bool {
+    pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), id, lit)
+}
+
+/// Whether the dictionary's `key` is the name `lit`.
+pub fn entry_is(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: [u8], lit: [u8]) -> bool {
+    match entry(data, mut doc, dict, key) {
+        .Some(id) => is_name(data, doc, id, lit),
+        .None => false,
+    }
+}
+
+pub fn number(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<f64> {
+    let .Some(r) = resolve(data, mut doc, id) else { return .None }
+    match pdf.arena_get(doc.arena, r) {
+        .Int(v) => .Some(v.to_f64()),
+        .Real(sp) => {
+            let b = std.bytes.Bytes.new()
+            pdf.push_span(mut b, data, doc.arena.pool(), doc.objstm_pool.view_of(), sp)
+            .Some(parse_num(b.view_of()))
+        },
+        _ => .None,
+    }
+}
+
+pub fn entry_num(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: [u8], other: f64) -> f64 {
+    match entry_raw(data, doc, dict, key) {
+        .Some(id) => number(data, mut doc, id) ?? other,
+        .None => other,
+    }
+}
+
+/// The text of a name, or "".
+pub fn name_text(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> str {
+    match pdf.arena_get(doc.arena, id) {
+        .Name(sp) => pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), sp),
+        _ => "",
+    }
+}
+
+/// The array's item ids, or none.
+pub fn items_of(doc: pdf.Doc, id: pdf.ObjId) -> Vec<pdf.ObjId> {
+    let out: Vec<pdf.ObjId> = []
+    if pdf.arena_get(doc.arena, id) is .Array { start, len } {
+        let s = start.to_u64()
+        for k in 0..len.to_u64() { out.push(doc.arena.items()[s + k]) }
+    }
+    out
+}
+
+/// The decoded bytes of a stream object.
+pub fn stream_bytes(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<u8> fails { pdf.Error } {
+    let .Stream { dict, data_src: .Main, data_start, data_len } = pdf.arena_get(doc.arena, id) else { return [] }
+    let raw = data[data_start..(data_start + data_len)]
+    let names: Vec<str> = []
+    if entry(data, mut doc, dict, "Filter") is .Some(f) {
+        match pdf.arena_get(doc.arena, f) {
+            .Name(_) => names.push(name_text(data, doc, f)),
+            .Array { .. } => {
+                for it in items_of(doc, f) {
+                    if resolve(data, mut doc, it) is .Some(r) { names.push(name_text(data, doc, r)) }
+                }
+            },
+            _ => {},
+        }
+    }
+    // A picture's own coding stays: what is asked for is the JPEG itself.
+    let ours = false
+    if names.len() > 0 && (names[names.len() - 1] == "DCTDecode" || names[names.len() - 1] == "DCT") {
+        names.truncate(names.len() - 1)
+        ours = true
+    }
+    for n in names { if n == "ASCII85Decode" || n == "A85" || n == "LZWDecode" || n == "LZW" || n == "RunLengthDecode" || n == "RL" { ours = true } }
+    if !ours {
+        let failed = false
+        let got = pdf.decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, MAX_STREAM) catch {
+            e => {
+                if names.len() != 1 || (names[0] != "FlateDecode" && names[0] != "Fl") { fail e }
+                failed = true
+                let none: Vec<u8> = []
+                none
+            },
+        }
+        if !failed { return got }
+        // Extra bytes at the end or a wrong checksum: the text inside is still good.
+        return inflate_what_we_can(raw)
+    }
+    let cur: Vec<u8> = []
+    cur.push_bytes(raw)
+    for n in names {
+        cur = if n == "ASCII85Decode" || n == "A85" { un_ascii85(cur.view_of()) }
+            else if n == "ASCIIHexDecode" || n == "AHx" { un_hex(cur.view_of()) }
+            else if n == "LZWDecode" || n == "LZW" { un_lzw(cur.view_of(), true) }
+            else if n == "RunLengthDecode" || n == "RL" { un_runlength(cur.view_of()) }
+            else if n == "FlateDecode" || n == "Fl" { inflate_what_we_can(cur.view_of()) }
+            else { fail pdf.Error.Unsupported { what: "stream filter /$n" } }
+    }
+    cur
+}
+
+/// Inflates zlib data, forgiving trailing bytes and a wrong checksum.
+pub fn inflate_what_we_can(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let opts = std.compress.deflate.Options { max_out: MAX_STREAM }
+    let ok = try {
+        std.compress.deflate.inflate_zlib_consumed_into(raw, opts, mut out)?
+        true
+    } catch { _ => false }
+    if ok || out.len() > 0 { return out }
+    if raw.len() > 2 {
+        let _ = try {
+            std.compress.deflate.inflate_consumed_into(raw[2..], opts, 32768, mut out)?
+            true
+        } catch { _ => false }
+    }
+    out
+}
+
+pub fn un_hex(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let hi: u8 = 255
+    for b in d {
+        if b == '>' { break }
+        let v = hex_val(b)
+        if v > 15 { continue }
+        if hi > 15 { hi = v } else {
+            out.push(hi * 16 + v)
+            hi = 255
+        }
+    }
+    if hi <= 15 { out.push(hi * 16) }
+    out
+}
+
+pub fn un_ascii85(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let acc: u64 = 0
+    let k: u64 = 0
+    let i: u64 = if d.len() > 1 && d[0] == '<' && d[1] == '~' { 2 } else { 0 }
+    while i < d.len() {
+        let b = d[i]
+        i += 1
+        if b == '~' { break }
+        if b == 'z' && k == 0 {
+            for _ in 0..4 { out.push(0) }
+            continue
+        }
+        if b < '!' || b > 'u' { continue }
+        acc = acc * 85 + (b - '!').to_u64()
+        k += 1
+        if k == 5 {
+            push_be(mut out, acc, 4)
+            acc = 0
+            k = 0
+        }
+    }
+    if k > 1 {
+        for _ in k..5 { acc = acc * 85 + 84 }
+        push_be(mut out, acc, k - 1)
+    }
+    out
+}
+
+/// The first `n` of the four big-endian bytes of `v`.
+priv fn push_be(mut out: Vec<u8>, v: u64, n: u64) {
+    for j in 0..n {
+        let shift: u64 = 24 - 8 * j
+        out.push(((v >> shift) & 255).to_u8())
+    }
+}
+
+pub fn un_runlength(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i].to_u64()
+        i += 1
+        if c == 128 { break }
+        if c < 128 {
+            let e = std.num.min<u64>(i + c + 1, d.len())
+            out.push_bytes(d[i..e])
+            i = e
+        } else if i < d.len() {
+            for _ in 0..(257 - c) { out.push(d[i]) }
+            i += 1
+        }
+    }
+    out
+}
+
+/// LZW as PDF and TIFF write it. `early` is PDF's default `/EarlyChange 1`.
+pub fn un_lzw(d: [u8], early: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Each code above 257 is a stretch of `out`: where it starts and how long it is.
+    let starts: Vec<u64> = Vec.filled(4097, 0)
+    let lens: Vec<u64> = Vec.filled(4097, 0)
+    let next: u64 = 258
+    let width: u64 = 9
+    let acc: u64 = 0
+    let have: u64 = 0
+    let prev_start: u64 = 0
+    let prev_len: u64 = 0
+    let ahead: u64 = if early { 1 } else { 0 }
+    let i: u64 = 0
+    loop () {
+        while have < width && i < d.len() {
+            acc = ((acc << 8) | d[i].to_u64()) & 0xFFFF_FFFF
+            have += 8
+            i += 1
+        }
+        if have < width || out.len() > MAX_STREAM { break }
+        let code = (acc >> (have - width)) & ((1 << width) - 1)
+        have -= width
+        if code == 257 { break }
+        if code == 256 {
+            next = 258
+            width = 9
+            prev_len = 0
+            continue()
+        }
+        let at = out.len()
+        if code < 256 { out.push(code.to_u8()) }
+        else if code < next {
+            for k in 0..lens[code] {
+                let b = out[starts[code] + k]
+                out.push(b)
+            }
+        } else if code == next && prev_len > 0 {
+            for k in 0..prev_len {
+                let b = out[prev_start + k]
+                out.push(b)
+            }
+            let b = out[prev_start]
+            out.push(b)
+        } else { break }
+        if prev_len > 0 && next < 4096 {
+            starts[next] = prev_start
+            lens[next] = prev_len + 1
+            next += 1
+        }
+        prev_start = at
+        prev_len = out.len() - at
+        width = if next + ahead >= 2048 { 12 } else if next + ahead >= 1024 { 11 } else if next + ahead >= 512 { 10 } else { 9 }
+        continue()
+    }
+    out
+}

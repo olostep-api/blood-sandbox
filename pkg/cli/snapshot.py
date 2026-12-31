@@ -6,9 +6,12 @@ HTML_MAX = 16 * MIB
 ASSET_LIMIT = 4 * MIB
 ASSET_BUDGET = 20 * MIB
 ASSET_COUNT = 160
+PDF_LIMIT = 32 * MIB
 MEDIA_TYPES = {
     'html': {'text/html'},
     'robots': {'text/plain'},
+    # Many servers send files without a type. The caller checks the signature.
+    'pdf': {'application/pdf', 'application/x-pdf', 'application/octet-stream'},
     'css': {'text/css'},
     'js': {'application/javascript', 'text/javascript', 'application/ecmascript',
            'text/ecmascript', 'application/x-javascript'},
@@ -95,7 +98,8 @@ def _snapshot_body(response, limit, kind):
         raise _SnapshotError('snapshot request failed')
     if (len(headers.get_all('Content-Type', [])) != 1
             or headers.get_content_type() not in MEDIA_TYPES[kind]):
-        raise _SnapshotError('expected an HTML document' if kind == 'html' else 'unexpected asset type')
+        raise _SnapshotError({'html': 'expected an HTML document', 'pdf': 'expected a PDF document'}
+                             .get(kind, 'unexpected asset type'))
     if response.getheader('Content-Encoding', 'identity').lower() != 'identity':
         raise _SnapshotError('compressed snapshot response is not supported')
     length = response.getheader('Content-Length')
@@ -105,7 +109,8 @@ def _snapshot_body(response, limit, kind):
         raise _SnapshotError('invalid snapshot response')
     if length is not None and (not length.isdigit() or len(length) > 10):
         raise _SnapshotError('invalid response length')
-    too_large = html_limit_message(limit) if kind == 'html' else 'asset exceeds size limit'
+    too_large = (html_limit_message(limit) if kind == 'html' else
+                 f'PDF exceeds {limit // MIB} MiB' if kind == 'pdf' else 'asset exceeds size limit')
     if length is not None and int(length) > limit:
         raise _SnapshotError(too_large)
     data = response.read(limit + 1)
@@ -222,9 +227,9 @@ def _fetch(url, limit, allowed_hosts, kind, *, deadline=None, consume=None, cont
     import socket
     import time
 
-    if type(limit) is not int or not 0 < limit <= (HTML_MAX if kind == 'html' else ASSET_LIMIT):
+    if type(limit) is not int or not 0 < limit <= {'html': HTML_MAX, 'pdf': PDF_LIMIT}.get(kind, ASSET_LIMIT):
         raise ValueError('invalid snapshot size limit')
-    end = time.monotonic() + 10
+    end = time.monotonic() + (60 if kind == 'pdf' else 10)
     if deadline is not None:
         end = min(end, deadline)
 

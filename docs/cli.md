@@ -19,6 +19,7 @@ blood-sandbox run -- uname --help   # Show help for uname inside the guest
 | `shell [--ttl 10m]` | Open a [disposable Linux shell](#linux-shell) with persistent variables and working directory. |
 | `browser screenshot` or `browser markdown` | Render a [live HTTPS snapshot](#blood-browser), stdin or workspace file. Use `--allow-host` to restrict destinations. |
 | `scrape`, `map`, `crawl` | [Extract Markdown, find links or follow them](#web-helpers) with the browser pack. |
+| `pdf FILE`, `pdf URL` or `pdf -` | Turn a PDF into [Markdown](#pdf-to-markdown), scanned pages included. Source builds only for now. |
 | `agent` | Keep one VM open for [JSON Lines requests](agents.md), and discard it on EOF. |
 | `--json help` | Discover [agent operations and limits](#for-agents). |
 | `doctor` | Check the host and selected runtime packs without booting. |
@@ -50,7 +51,7 @@ blood-sandbox create --name scrape --languages blood,python --browser
 blood-sandbox destroy scrape
 ~~~
 
-Use `make build PACKS=all` to prepare everything. Pack names are `blood`, `python`, `node`, `bash` and `browser`. JavaScript and TypeScript share the Node disk. Rebuilding with fewer packs excludes the others from the manifest and the offline bundle, even if the build cache still has them.
+Use `make build PACKS=all` to prepare everything the installer offers. Pack names are `blood`, `python`, `node`, `bash` and `browser`, plus `pdf` in source builds (`PACKS=all,pdf`). JavaScript and TypeScript share the Node disk. Rebuilding with fewer packs excludes the others from the manifest and the offline bundle, even if the build cache still has them.
 
 For files, `run` infers the language from the extension. For stdin, use `--lang`. Either one selects that runtime automatically unless you pass an explicit list. For commands and named sessions, `--languages` replaces the default list; `none` leaves only the shell and basic utilities. `--browser` is independent. Sessions keep the same selection until destroyed.
 
@@ -234,6 +235,22 @@ blood-sandbox crawl https://docs.olostep.com --limit 1000 --max-depth 3 \
 Discovery ignores fragments, self-links, `nofollow`, download links and common non-HTML extensions. The browser samples up to 1,024 unique links or about 256 KiB of URL characters per page. Query strings remain distinct. `--allow-host` and `--allow-all-hosts` control the starting URL, redirects and assets. **Neither expands traversal** beyond the final starting hostname. Use only trusted sites you have permission to crawl.
 
 `crawl` outputs JSON Lines with `url`, `depth`, `markdown` and `assets` on success. A failed child fetch produces an `error` record instead. A failed starting page, VM failure or exhausted job budget fails the command. Plain stdout flushes complete lines, so check the exit status even after receiving results. v0.1.11 caps **each JSON line** at 1 MiB. `-o` streams to a private temporary file and publishes a new file only on success. Use `--json crawl ... -o FILE` for large agent jobs: the single JSON response still limits inline stdout to 1 MiB. Check `count`, `failed`, `vms` and `downloadBytes`. The persistent `agent` cannot initiate web jobs.
+
+### PDF to Markdown
+
+The reader in [`reader/`](../reader/README.md) is written in Blood. The host passes the bytes to a fresh VM and never opens the PDF itself. The installer doesn't offer the `pdf` pack yet; build it with `make build PACKS=blood,pdf`.
+
+~~~sh
+blood-sandbox pdf report.pdf -o report.md
+blood-sandbox pdf https://example.com/report.pdf --pages 1-3
+blood-sandbox --json pdf - < scan.pdf
+~~~
+
+- Headings, lists, tables and columns become Markdown. `--text` gives plain lines instead. Repeated page headers and footers are left out.
+- Pages that are only pictures are read as well (English and other Latin letters, no handwriting). Ten pages took 39 seconds on a MacBook Air (M4), so raise `--timeout` (default 120, at most 600 seconds) or choose `--pages` for a long scan. `--no-ocr` skips them. JBIG2 and JPEG 2000 pictures can't be read yet; the command says so on stderr.
+- A PDF can have up to 32 MiB, and the output up to 8 MiB. Password-protected files are refused.
+- URLs follow the [same host rules](#blood-browser) as `browser`: public HTTPS only, private addresses blocked, `--allow-host` to restrict redirects.
+- The VM has 4 vCPUs (fewer on a smaller Mac) and 1 GiB. `crawl` doesn't read PDFs yet.
 
 ### Render your own HTML
 

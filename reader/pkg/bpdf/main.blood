@@ -1,0 +1,176 @@
+/// The command line: `bpdf [--text] [--pages 1-3] [--keep-repeats] [--stats] FILE.pdf`.
+namespace bpdf
+
+/// The largest PDF taken from stdin.
+const STDIN_LIMIT: u64 = 33_554_432
+
+const HELP: str = "bpdf [options] FILE.pdf|-\n\nPrints the PDF as Markdown. Use - for a PDF on stdin.\n\n  --text          plain text, one line per printed line\n  --pages SPEC    only these pages, such as 1-3,7\n  --keep-repeats  keep page headers, footers and page numbers\n  --stats         counts and problems on stderr\n  --ocr DIR       also read scanned pages, with the models in DIR\n  --ocr-again     with --ocr: also read scans that already hold a text layer\n"
+
+pub struct Converted {
+    pub text: std.bytes.Bytes,
+    pub pages: u64,
+    pub characters: u64,
+    pub unknown: u64,
+    /// Pages with images and no text: scans.
+    pub scanned: Vec<u64>,
+    /// Pages whose fonts don't say which letters most of their characters are.
+    pub coded: Vec<u64>,
+    /// Pages that couldn't be read, with the reason.
+    pub failed: Vec<(u64, str)>,
+    /// One line per font: its name, use and gaps.
+    pub fonts: Vec<str>,
+    /// How many scans were read by their pictures.
+    pub read: u64,
+    /// The file was damaged and had to be repaired first.
+    pub repaired: bool,
+}
+
+/// Turns a PDF's bytes into Markdown or text. `spec` picks pages, "" for all. A file whose index
+/// is damaged is repaired and read again.
+pub fn convert(data: [u8], spec: str, style: Style, letters: Option<LetterReader>) -> Converted needs { std.tasks.Tasks } fails { pdf.Error } {
+    let first = try { Option<Converted>.Some(attempt(data, spec, style, letters)?) } catch {
+        pdf.Error.Unsupported { what } => fail pdf.Error.Unsupported { what },
+        pdf.Error.InvalidPageRange { msg } => fail pdf.Error.InvalidPageRange { msg },
+        _ => .None,
+    }
+    if first is .Some(got) { if got.characters > 0 || got.scanned.len() > 0 || got.failed.len() == 0 { return got.clone() } }
+    match repaired(data) {
+        .Some(fixed) => {
+            let again = attempt(fixed.view_of(), spec, style, letters)?
+            again.repaired = true
+            again
+        },
+        .None => attempt(data, spec, style, letters)?,
+    }
+}
+
+fn attempt(data: [u8], spec: str, style: Style, letters: Option<LetterReader>) -> Converted needs { std.tasks.Tasks } fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages(data, mut doc)?
+    let res = Converted { text: std.bytes.Bytes.new(), pages: pages.len(), characters: 0, unknown: 0, scanned: [], coded: [], failed: [], fonts: [], repaired: false, read: 0 }
+    // Page numbers here count from 0.
+    let wanted: Vec<u64> = []
+    if spec == "" { for i in 0..pages.len() { wanted.push(i) } } else { wanted = pdf.parse_page_spec(spec, pages.len())? }
+    let r = Reader.new()
+    let lines: Vec<Line> = []
+    let blocks: u64 = 0
+    for p in wanted {
+        read_page(data, mut doc, mut r, pages[p]) catch { e => { res.failed.push((p + 1, pdf.format_pdf_error(e))) } }
+        res.characters += r.glyphs.len()
+        res.unknown += r.unknown
+        if (r.glyphs.len() == 0 || style.pictures_only) && r.images > 0 {
+            if letters is .Some(l) {
+                if page_picture(data, mut doc, r.pictures) is .Some(page) {
+                    r.glyphs.clear()
+                    r.edges.clear()
+                    read_scan(l, page, mut r.glyphs, mut r.edges)
+                }
+            }
+            if r.glyphs.len() == 0 { res.scanned.push(p + 1) } else { res.read += 1 }
+        }
+        if r.unknown > 20 && r.unknown * 2 > r.glyphs.len() { res.coded.push(p + 1) }
+        page_lines(r.glyphs, r.edges, p, mut blocks, mut lines)
+    }
+    for f in r.fonts { res.fonts.push("${f.name}: ${f.used} characters, ${f.unknown} without text, style ${f.flags}, wide ${f.wide}") }
+    write_document(move lines, wanted.len(), style, mut res.text)
+    res
+}
+
+/// Where the lines of text are on each scanned page, for testing: page, tilt, then one line each
+/// in points from the top left of the page picture.
+fn show_lines(data: [u8], mut picture: Vec<u8>) -> str fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages(data, mut doc)?
+    let r = Reader.new()
+    let out = std.bytes.Bytes.new()
+    for p in 0..pages.len() {
+        read_page(data, mut doc, mut r, pages[p])?
+        let .Some(page) = page_picture(data, mut doc, r.pictures) else { out.push_str("page ${p + 1} no picture\n"); continue }
+        let found = find_text_lines(page.gray, page.scale * 72.0)
+        out.push_str("page ${p + 1} ${page.gray.w} x ${page.gray.h} dpi ${page.scale * 72.0} tilt ${found.tilt} lines ${found.lines.len()} rules ${found.rules.len()}\n")
+        for l in found.lines { out.push_str("${l.x0.to_f64() / page.scale} ${l.y0.to_f64() / page.scale} ${l.x1.to_f64() / page.scale} ${l.y1.to_f64() / page.scale}\n") }
+        if p == 0 {
+            picture.push_bytes("P5\n${found.gray.w} ${found.gray.h}\n255\n")
+            let g = found.gray.px.clone()
+            for l in found.lines {
+                for x in l.x0..std.num.min(l.x1, found.gray.w) { g[l.y0 * found.gray.w + x] = 0; g[(l.y1 - 1) * found.gray.w + x] = 0 }
+                for y in l.y0..l.y1 { g[y * found.gray.w + l.x0] = 0; g[y * found.gray.w + l.x1 - 1] = 0 }
+            }
+            picture.push_bytes(g.view_of())
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(text) catch { _ => () } }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let style = Style { markdown: true, keep_repeats: false, pictures_only: false }
+    let spec = ""
+    let file = ""
+    let stats = false
+    let lines_only = false
+    let picture_to = ""
+    let models = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--text" { style.markdown = false }
+        else if a == "--keep-repeats" { style.keep_repeats = true }
+        else if a == "--stats" { stats = true }
+        else if a == "--ocr-again" { style.pictures_only = true }
+        else if a == "--lines" { lines_only = true }
+        else if a == "--picture" && i < args.len() { picture_to = args[i].clone(); i += 1 }
+        else if a == "--ocr" && i < args.len() { models = args[i].clone(); i += 1 }
+        else if a == "--pages" && i < args.len() { spec = args[i].clone(); i += 1 }
+        else if a == "--help" || a == "-h" { std.sys.Stdio.write_out(HELP) catch { _ => return 1 }; return 0 }
+        else if std.text.starts_with(a, "--") { say("bpdf: unknown option $a\n"); return 2 }
+        else { file = a }
+    }
+    if file == "" { say(HELP); return 2 }
+    let data = if file == "-" {
+        let sent = std.sys.Stdio.read_all_bytes(STDIN_LIMIT) catch { _ => { say("bpdf: expected a PDF of up to 32 MiB on stdin\n"); return 1 } }
+        let bytes: Vec<u8> = Vec.with_capacity(sent.len())
+        bytes.push_bytes(sent.view_of())
+        bytes
+    } else {
+        std.sys.Fs.read(file) catch { _ => { say("bpdf: can't read $file\n"); return 1 } }
+    }
+    if lines_only {
+        let picture: Vec<u8> = []
+        let text = show_lines(data.view_of(), mut picture) catch { _ => "" }
+        if text == "" {
+            let .Some(fixed) = repaired(data.view_of()) else { say("bpdf: can't read this file\n"); return 1 }
+            text = show_lines(fixed.view_of(), mut picture) catch { e => { say("bpdf: ${pdf.format_pdf_error(e)}\n"); return 1 } }
+        }
+        std.sys.Stdio.write_out(text) catch { _ => return 1 }
+        if picture_to != "" { std.sys.Fs.write(picture_to, picture) catch { _ => return 1 } }
+        return 0
+    }
+    let letters: Option<LetterReader> = .None
+    if models != "" {
+        let model = std.sys.Fs.read("$models/en.onnx") catch { _ => { say("bpdf: can't read $models/en.onnx\n"); return 1 } }
+        let list = std.sys.Fs.read("$models/en.chars.txt") catch { _ => { say("bpdf: can't read $models/en.chars.txt\n"); return 1 } }
+        letters = load_letters(model.view_of(), list.view_of())
+        if letters is .None { say("bpdf: the model in $models is damaged\n"); return 1 }
+    }
+    let res = provide { std.tasks.PoolTasks } { convert(data.view_of(), spec, style, letters) catch { e => {
+        let why = pdf.format_pdf_error(e)
+        say("bpdf: $file: $why\n")
+        return 1
+    } } }
+    if res.repaired { say("bpdf: the file is damaged; its index was rebuilt\n") }
+    for f in res.failed { say("bpdf: page ${f.0} wasn't fully read: ${f.1}\n") }
+    if res.scanned.len() > 0 { 
+        if models == "" { say("bpdf: ${res.scanned.len()} page(s) are scans with no text; they need OCR\n") }
+        else { say("bpdf: ${res.scanned.len()} page(s) hold only pictures in which no text was found or that can't be read yet\n") }
+    }
+    if res.coded.len() > 0 { say("bpdf: ${res.coded.len()} page(s) have fonts that don't say which letters they show, so most of their text is missing; they need OCR\n") }
+    if stats && res.read > 0 { say("read ${res.read} scanned page(s)\n") }
+    if stats { say("pages ${res.pages}, characters ${res.characters}, without text ${res.unknown}, scanned ${res.scanned.len()}\n") }
+    if stats { for f in res.fonts { say("font $f\n") } }
+    std.sys.Stdio.write_out(res.text.view_of()) catch { _ => return 1 }
+    0
+}

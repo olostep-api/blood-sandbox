@@ -15,11 +15,11 @@ JAILS = ROOT / 'jails'
 CGROUP = Path('/sys/fs/cgroup/blood-sandbox')
 
 
-PACKS = ('blood', 'python', 'node', 'bash', 'browser')
+PACKS = ('blood', 'python', 'node', 'bash', 'browser', 'pdf')
 
 
 def disks(mask):
-    if not re.fullmatch(r'[0-9]|[12][0-9]|3[01]', mask):
+    if not re.fullmatch(r'[0-9]|[1-5][0-9]|6[0-3]', mask):
         raise ValueError('invalid disk selector')
     names = ['base'] if int(mask) else []
     names.extend(name for i, name in enumerate(PACKS) if int(mask) & (1 << i))
@@ -95,6 +95,9 @@ def launch(name, base, uid, names):
     for asset in ['Image', 'initramfs.gz', *(p + '.sqfs' for p in names)]:
         os.link(ROOT / asset, root / asset)
     cpus, memory = (2, 3072) if 'blood' in names else (1, 512)
+    if names == ['base', 'pdf']:
+        # Reading a scanned page takes 13-17 CPU seconds, spread over all cores.
+        cpus, memory = 4, 1024
     config = {
         'machine-config': {'vcpu_count': cpus, 'mem_size_mib': memory},
         'boot-source': {'kernel_image_path': '/Image', 'initrd_path': '/initramfs.gz',
