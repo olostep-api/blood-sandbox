@@ -301,7 +301,7 @@ class LinkMap(Crawl):
             return outcome
         result.update(count=len(self.links), attempted=self.count, mapFailures=self.failed,
                       downloadBytes=summary['downloadBytes'], vms=self.boots, mediaType='text/plain')
-        return site_output(self.opt, result, ''.join(url + '\n' for url in self.links).encode())
+        return map_output(self.opt, self.opt.source, self.links, result)
 
 
 def site_crawl(opt, limit, allowed, result, stream=None):

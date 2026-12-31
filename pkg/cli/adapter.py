@@ -21,7 +21,7 @@ COMMANDS = {
     'inspect': 'ID',
     'destroy': 'ID',
     'scrape': 'URL [--no-js] [-o PAGE.md] [--screenshot PAGE.png] [--html-only] [--allow-host HOST ... | --allow-all-hosts]',
-    'map': 'URL [--no-js] [--limit N] [--max-depth N] [--concurrency N] [--delay-ms N] [--timeout SEC] [--max-download-mib N] [-o links.txt] [--allow-host HOST ... | --allow-all-hosts]',
+    'map': 'URL [--no-js] [--limit N] [--max-depth N] [--concurrency N] [--delay-ms N] [--timeout SEC] [--max-download-mib N] [--format tree|list|json] [-o links.txt] [--allow-host HOST ... | --allow-all-hosts]',
     'crawl': 'URL [--no-js] [--limit N] [--max-depth N] [--concurrency N] [--delay-ms N] [--timeout SEC] [--max-download-mib N] [--resume DIR] [-o pages.jsonl] [--allow-host HOST ... | --allow-all-hosts]',
     'browser': ("screenshot|markdown (URL [--allow-host HOST_OR_*.DOMAIN ... | --allow-all-hosts] "
                 '[--html-only] | - | --session ID --file NAME) '
@@ -86,6 +86,8 @@ def browser(args, result, verb='browser', stream=None):
         parser.add_argument('--max-download-mib', type=int, default=512)
         if verb == 'crawl':
             parser.add_argument('--resume', metavar='DIR')
+        else:
+            parser.add_argument('--format', choices=('tree', 'list', 'json'), default='tree')
     else:
         parser.add_argument('--html-only', action='store_true')
         parser.add_argument('--screenshot')

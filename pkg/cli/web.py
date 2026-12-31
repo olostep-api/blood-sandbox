@@ -159,7 +159,76 @@ def site_map(opt, limit, allowed, result):
         return status, phase, b'', err
     links = result.pop('links')[:opt.limit]
     result.update(count=len(links), mediaType='text/plain')
-    return site_output(opt, result, ''.join(url + '\n' for url in links).encode())
+    return map_output(opt, opt.source, links, result)
+
+
+TREE_DEPTH = 64
+
+
+def site_tree(source, links):
+    """Nest same-host URLs by path segment, in discovery order.
+
+    A node is {'url', 'page', 'children'}. 'page' is False for a path prefix that
+    no discovered URL names (e.g. /blog/2024 above /blog/2024/post). A query string
+    is one more level below its path. URLs that land on the same node (for example
+    /docs and /docs/) keep the first as 'url' and list the rest in 'also'.
+    """
+    from urllib.parse import urlsplit, urlunsplit
+    hosts = [urlsplit(url).hostname for url in links]
+    start = urlsplit(source)
+    host = start.hostname if start.hostname in hosts or not hosts else hosts[0]  # After a redirect.
+    root = {'url': urlunsplit(('https', host, '/', '', '')), 'page': False, 'children': {}}
+    for url in [source, *links]:
+        parts = urlsplit(url)
+        node, path = root, ''
+        if parts.hostname != host:
+            keys = [url]  # Never nest another host under this one.
+        else:
+            keys = [s for s in parts.path.split('/') if s]
+            if len(keys) > TREE_DEPTH:  # Bound recursion; keep the tail as one segment.
+                keys[TREE_DEPTH - 1:] = ['/'.join(keys[TREE_DEPTH - 1:])]
+            keys += ['?' + parts.query] if parts.query else []
+        for key in keys:
+            if not key.startswith('?') and key != url:
+                path += '/' + key
+            if key not in node['children']:
+                node['children'][key] = {'url': urlunsplit(('https', host, path, '', '')),
+                                         'page': False, 'children': {}}
+            node = node['children'][key]
+        if not node['page']:
+            node['page'], node['url'] = True, url
+        elif url != node['url']:
+            node.setdefault('also', []).append(url)
+
+    def finish(node):
+        out = {'url': node['url'], 'page': node['page']}
+        if 'also' in node:
+            out['also'] = node['also']
+        out['children'] = [finish(child) for child in node['children'].values()]
+        return out
+    return finish(root)
+
+
+def tree_text(node, depth=0):
+    """Indented outline, two spaces per level; '(no page)' marks a bare path prefix."""
+    lines = ['  ' * depth + node['url'] + ('' if node['page'] else '  (no page)')]
+    lines += ['  ' * depth + url for url in node.get('also', ())]
+    for child in node['children']:
+        lines += tree_text(child, depth + 1)
+    return lines
+
+
+def map_output(opt, source, links, result):
+    if opt.format == 'list':
+        return site_output(opt, result, ''.join(url + '\n' for url in links).encode())
+    # The start address as typed may lack https:// or carry a #fragment; use the page it names.
+    tree = site_tree(page_key(_snapshot_url(source)), links)
+    if opt.format == 'json':
+        import json
+        result['mediaType'] = 'application/json'
+        # Compact: indentation would double the size and reach the 1 MiB limit sooner.
+        return site_output(opt, result, (json.dumps(tree, separators=(',', ':')) + '\n').encode())
+    return site_output(opt, result, ('\n'.join(tree_text(tree)) + '\n').encode())
 
 
 def site_output(opt, result, out):

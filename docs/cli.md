@@ -220,13 +220,15 @@ blood-sandbox crawl https://docs.olostep.com --limit 3 --max-depth 1 -o docs.jso
 With v0.1.11 and the browser pack, map up to **1,000 links** or crawl up to **1,000 pages**. For a site you are authorized to crawl:
 
 ~~~sh
-blood-sandbox map https://docs.olostep.com --max-depth 2 --limit 1000 -o urls.txt
+blood-sandbox map https://docs.olostep.com --max-depth 2 --limit 1000 --format list -o urls.txt
 blood-sandbox crawl https://docs.olostep.com --limit 1000 --max-depth 3 \
   --allow-host docs.olostep.com --concurrency 3 --resume docs-state -o docs.jsonl
+blood-sandbox map https://docs.olostep.com --max-depth 2 --format json -o site.json
 ~~~
 
 - `--limit` is a ceiling, not a target. For `crawl` it counts attempts including the start (default 5); for `map` it counts distinct discovered URLs (default 100). A site with fewer reachable links returns fewer records.
 - `--max-depth` defaults to 1. A crawl accepts 0–10 hops (0 means the start only). A map accepts 1–10: depth 1 lists links without visiting them; greater depths follow links using crawl rules until the limit, without extracting Markdown. A listed URL is not a promise that robots rules permit visiting it. Check `attempted` and `mapFailures` in recursive map JSON.
+- `map` prints links as a tree nested by URL path, two spaces per level. `--format list` prints one URL per line (the output before this release); `--format json` prints the tree as JSON with `url`, `page` and `children`. A path level that no discovered URL names shows as `(no page)` (`page: false`). URLs that land on the same node, such as `/docs` and `/docs/`, are listed under `also`. A query string is one level below its path. Use `--format list` in scripts that expect plain URLs, because tree lines are indented and may name a `(no page)` path. The tree reflects URL paths, not which page links to which.
 - `--concurrency` selects 1–8 tabs (default 3). `--delay-ms` spaces document starts including redirects (default 100, range 0–1000); it does not pace individual assets. Keep the delay appropriate for the site. More tabs help when waiting on requests, not necessarily on local input.
 - If a browser VM fails during a crawl, for example when a tab runs out of memory on a heavy page, its unfinished pages retry in a new VM with half as many tabs, in the same output order. A page that fails three VMs is recorded with an `error`; for the start page the crawl fails. The summary then reports `vmFailures` and the final `concurrency`. A slow page no longer holds up the other tabs; finished pages wait their turn so output order is unchanged.
 - `--timeout` sets the wall budget in seconds (default 600, range 1–3600). `--max-download-mib` limits HTTP response bytes across documents, robots, redirects and assets (default 512, range 1–2048). Browser VMs rotate after at most 100 pages or sooner as time or transport limits approach. Heavy pages can still exceed a VM limit; reduce concurrency. Assets are counted per page, including cache hits.

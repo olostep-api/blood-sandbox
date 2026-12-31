@@ -112,12 +112,14 @@ for URLs: --no-js, --html-only, --allow-host HOST and --allow-all-hosts.
 Requires the browser pack. See blood-sandbox help browser.
 """,
         "map" => """
-Usage: blood-sandbox map URL [--limit N] [--max-depth N] [--no-js] [-o links.txt]
+Usage: blood-sandbox map URL [--limit N] [--max-depth N] [--no-js] [--format tree|list|json] [-o links.txt]
 
-List distinct same-host HTTPS links, one per line (1-1000, default 100).
-Default depth 1 lists links without visiting them. Depth 2-10 follows
-links to discover more, subject to robots.txt and crawl budgets. See help
-crawl for --concurrency, --delay-ms, --timeout and --max-download-mib.
+List distinct same-host HTTPS links (1-1000, default 100) as a tree nested
+by URL path, two spaces per level. --format list prints one URL per line;
+--format json prints the tree as JSON. Default depth 1 lists links without
+visiting them. Depth 2-10 follows links to discover more, subject to
+robots.txt and crawl budgets. See help crawl for --concurrency, --delay-ms,
+--timeout and --max-download-mib.
 Requires the browser pack. See help browser for host rules.
 """,
         "crawl" => """

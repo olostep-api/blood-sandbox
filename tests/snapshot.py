@@ -518,6 +518,120 @@ class CrawlRecoveryTest(unittest.TestCase):
         self.assertIn(self.site + '/landing', [r['url'] for r in rows])
         self.assertFalse([r for r in rows if 'error' in r])
 
+class MapTreeTest(unittest.TestCase):
+    site_tree = staticmethod(web['site_tree'])
+    tree_text = staticmethod(web['tree_text'])
+    map_output = staticmethod(web['map_output'])
+
+    def test_nests_by_path_in_discovery_order(self):
+        tree = self.site_tree('https://olostep.com/', [
+            'https://olostep.com/api-endpoints',
+            'https://olostep.com/pricing',
+            'https://olostep.com/api-endpoints/searches',
+            'https://olostep.com/api-endpoints/scrapes'])
+        self.assertEqual(self.tree_text(tree), [
+            'https://olostep.com/',
+            '  https://olostep.com/api-endpoints',
+            '    https://olostep.com/api-endpoints/searches',
+            '    https://olostep.com/api-endpoints/scrapes',
+            '  https://olostep.com/pricing'])
+
+    def test_marks_missing_parents_and_merges_aliases(self):
+        tree = self.site_tree('https://example.com/docs', [
+            'https://example.com/docs/',
+            'https://example.com/blog/2024/post',
+            'https://example.com/docs?page=2'])
+        self.assertEqual(self.tree_text(tree), [
+            'https://example.com/  (no page)',
+            '  https://example.com/docs',
+            '  https://example.com/docs/',
+            '    https://example.com/docs?page=2',
+            '  https://example.com/blog  (no page)',
+            '    https://example.com/blog/2024  (no page)',
+            '      https://example.com/blog/2024/post'])
+        docs = tree['children'][0]
+        self.assertEqual((docs['page'], docs['also']), (True, ['https://example.com/docs/']))
+
+    def test_redirected_host_and_foreign_links_stay_flat(self):
+        tree = self.site_tree('https://example.com/', ['https://www.example.com/a'])
+        self.assertEqual(self.tree_text(tree), [
+            'https://www.example.com/  (no page)',
+            '  https://example.com/',
+            '  https://www.example.com/a'])
+
+    def test_deep_paths_are_bounded(self):
+        url = 'https://example.com/' + '/'.join(['x'] * 1500)
+        lines = self.tree_text(self.site_tree('https://example.com/', [url]))
+        self.assertEqual(len(lines), web['TREE_DEPTH'] + 1)
+        self.assertEqual(lines[-1].strip(), url)
+
+    def test_formats(self):
+        import json
+        from types import SimpleNamespace
+        links = ['https://example.com/a', 'https://example.com/a/b']
+        def run(fmt):
+            result = {'mediaType': 'text/plain'}
+            opt = SimpleNamespace(format=fmt, output='-')
+            status, _, out, _ = self.map_output(opt, 'https://example.com/', links, result)
+            self.assertEqual(status, 0)
+            return out, result
+        out, result = run('list')
+        self.assertEqual((out, result['mediaType']), (b'https://example.com/a\nhttps://example.com/a/b\n', 'text/plain'))
+        out, _ = run('tree')
+        self.assertEqual(out, b'https://example.com/\n  https://example.com/a\n    https://example.com/a/b\n')
+        out, result = run('json')
+        self.assertEqual(result['mediaType'], 'application/json')
+        self.assertEqual(json.loads(out)['children'][0]['children'][0]['url'], 'https://example.com/a/b')
+
+    def test_start_address_as_typed(self):
+        import json
+        from types import SimpleNamespace
+        links = ['https://docs.olostep.com/sdks']
+        expected = ['https://docs.olostep.com/', '  https://docs.olostep.com/sdks']
+        for source in ('docs.olostep.com', 'https://docs.olostep.com/#intro', 'https://docs.olostep.com'):
+            opt = SimpleNamespace(format='tree', output='-')
+            out = self.map_output(opt, source, links, {})[2]
+            self.assertEqual(out.decode().splitlines(), expected, source)
+        opt = SimpleNamespace(format='json', output='-')
+        tree = json.loads(self.map_output(opt, 'docs.olostep.com', [], {})[2])
+        self.assertEqual(tree, {'url': 'https://docs.olostep.com/', 'page': True, 'children': []})
+
+    def test_json_is_compact(self):
+        from types import SimpleNamespace
+        links = ['https://example.com/a', 'https://example.com/a/b']
+        out = self.map_output(SimpleNamespace(format='json', output='-'), 'https://example.com/', links, {})[2]
+        self.assertEqual(out.count(b'\n'), 1)
+        self.assertNotIn(b': ', out)
+
+
+class MapDefaultTest(unittest.TestCase):
+    """The real map parser: tree by default, list and json on request, map only."""
+
+    def parse(self, verb, *args):
+        ns = {'__name__': 'blood_adapter', 'PLAY_TOUR_SOURCES': {}}
+        for name in ('snapshot', 'assets', 'markdown', 'page', 'web', 'crawl', 'agent', 'playground', 'adapter'):
+            exec(compile((cli / f'{name}.py').read_text(), name, 'exec'), ns)
+        seen = []
+        ns['invoke'] = lambda command: (0, 'execution', b'', b'')  # doctor check
+        ns['site_map'] = lambda opt, limit, allowed, result: seen.append(opt) or (0, 'execution', b'', b'')
+        ns['site_crawl'] = lambda opt, *rest: seen.append(opt) or (0, 'execution', b'', b'')
+        ns['browser']([*args], {}, verb=verb)
+        return seen[0]
+
+    def test_tree_is_the_default(self):
+        self.assertEqual(self.parse('map', 'https://example.com/').format, 'tree')
+
+    def test_list_and_json_on_request(self):
+        for fmt in ('list', 'json', 'tree'):
+            self.assertEqual(self.parse('map', 'https://example.com/', '--format', fmt).format, fmt)
+
+    def test_rejected_values_and_verbs(self):
+        with self.assertRaises(ValueError):  # argparse exits; the adapter parser raises
+            self.parse('map', 'https://example.com/', '--format', 'xml')
+        with self.assertRaises(ValueError):
+            self.parse('crawl', 'https://example.com/', '--format', 'tree')
+        self.assertFalse(hasattr(self.parse('crawl', 'https://example.com/'), 'format'))
+
 
 if __name__ == '__main__':
     unittest.main()

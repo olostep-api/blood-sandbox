@@ -172,7 +172,7 @@ blood-sandbox map https://docs.olostep.com --limit 5
 blood-sandbox crawl https://docs.olostep.com --limit 3
 ~~~
 
-`map` lists links. `crawl` streams one JSON line per page with its URL and Markdown or an error. Use `--no-js` to skip page scripts.
+`map` shows a site's links as a tree by URL path (`--format list` for one URL per line). `crawl` streams one JSON line per page with its URL and Markdown or an error. Use `--no-js` to skip page scripts.
 
 **[New in v0.1.11](docs/cli.md#web-helpers):** Map or crawl up to 1,000 pages and resume interrupted crawls. Already installed? Run `blood-sandbox upgrade`.
 

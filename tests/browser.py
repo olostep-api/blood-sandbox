@@ -147,13 +147,13 @@ def asset_render():
             assert scope['dispatch'](['crawl', url], {})[:2] == (124, 'timeout')
         requests.clear()
         result = {}
-        status, _, out, err = scope['dispatch'](['map', url, '--allow-all-hosts'], result)
+        status, _, out, err = scope['dispatch'](['map', url, '--allow-all-hosts', '--format', 'list'], result)
         assert status == 0 and requests == ['index.html'], (err, requests)
         assert out.splitlines() == [b'https://example.com/first', b'https://example.com/second'], out
-        assert scope['dispatch'](['map', url, '--no-js'], {})[2] == b'https://example.com/first\n'
+        assert scope['dispatch'](['map', url, '--no-js', '--format', 'list'], {})[2] == b'https://example.com/first\n'
         requests.clear()
         result = {}
-        status, _, out, err = scope['dispatch'](['map', url, '--max-depth', '2'], result)
+        status, _, out, err = scope['dispatch'](['map', url, '--max-depth', '2', '--format', 'list'], result)
         assert not status and result['count'] == 4 and result['attempted'] == 3, (err, result)
         assert [urlsplit(s).path for s in out.decode().splitlines()] == ['/first', '/second', '/private', '/last']
         assert sorted(requests) == ['first', 'index.html', 'robots.txt', 'second']
@@ -248,7 +248,7 @@ def asset_render():
         assert not requests and not resumed.exists()
 
         files['index.html'] = b''.join(f'<a href="/item/{i}">Link</a>'.encode() for i in range(1001))
-        links = scope['dispatch'](['map', url, '--limit', '1000'], {})[2].splitlines()
+        links = scope['dispatch'](['map', url, '--limit', '1000', '--format', 'list'], {})[2].splitlines()
         assert len(links) == 1000 and links[-1].endswith(b'/999')
 
         files['index.html'] = b'<a href="/first">First</a>' + b'y' * 550000
