@@ -50,7 +50,7 @@ static void execute(char **argv, int input, int out, int err) {
     if (input < 0 || dup2(input, 0) < 0 || dup2(out, 1) < 0 || dup2(err, 2) < 0) _exit(126);
     if (syscall(SYS_close_range, 3, ~0U, 0)) _exit(126);
     limit(RLIMIT_CORE, 0);
-    // One scanned page needs 13-17 CPU seconds. The host deadline (at most 600 s
+    // One scanned page needs 8-13 CPU seconds. The host deadline (at most 600 s
     // on 4 vCPUs) still bounds the whole VM.
     limit(RLIMIT_CPU, strcmp(argv[0], "blood-pdf") ? 8 : 2400);
     limit(RLIMIT_FSIZE, 96 * 1024 * 1024);

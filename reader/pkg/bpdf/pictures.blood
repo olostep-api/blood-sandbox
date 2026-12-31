@@ -178,6 +178,17 @@ priv fn raw_stream(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> [u8] {
     data[0..0]
 }
 
+/// How many pixels a page's pictures have, without decoding them.
+pub fn pixels_of(data: [u8], mut doc: pdf.Doc, pictures: Vec<Picture>) -> u64 {
+    let sum: u64 = 0
+    for p in pictures {
+        let w = entry_num(data, mut doc, p.id, "Width", 0.0).to_u64()
+        let h = entry_num(data, mut doc, p.id, "Height", 0.0).to_u64()
+        if w <= MAX_SIDE && h <= MAX_SIDE { sum += w * h }
+    }
+    sum
+}
+
 /// The pictures of a page put together as it looks. None if there are none or some can't be read.
 pub fn page_picture(data: [u8], mut doc: pdf.Doc, pictures: Vec<Picture>) -> Option<PagePicture> {
     let left: f64 = 1.0e9

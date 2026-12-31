@@ -1,5 +1,6 @@
 /// `bloodonnx`: runs PaddleOCR's models. From github.com/kishorek/bloodonnx at 74c4abde (MIT),
-/// without its command line and tests. Changed here: weights and results are borrowed, not copied, on every run.
+/// without its command line and tests. Changed here: weights and results are borrowed, not copied, on every run,
+/// and convolutions are faster (pointwise.blood, depthwise.blood).
 Package {
     name: "bloodonnx"
     src: "."

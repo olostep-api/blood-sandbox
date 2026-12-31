@@ -44,6 +44,28 @@ pub fn convert(data: [u8], spec: str, style: Style, letters: Option<LetterReader
     }
 }
 
+/// How many scanned pages are read together. A page with huge pictures is read alone, to save memory.
+const TOGETHER: u64 = 4
+const TOGETHER_PIXELS: u64 = 40_000_000
+
+/// A page whose letters are known, or will be once its picture is read.
+struct HeldPage { page: u64, glyphs: Vec<Glyph>, edges: Vec<Edge>, unknown: u64, scan: bool, picture: bool }
+
+/// Reads the pictures that are waiting and arranges the letters of all held pages, in order.
+fn finish_pages(letters: Option<LetterReader>, mut held: Vec<HeldPage>, mut pictures: Vec<PagePicture>, mut res: Converted, mut blocks: u64, mut lines: Vec<Line>) needs { std.tasks.Tasks } {
+    let read: Vec<(Vec<Glyph>, Vec<Edge>)> = []
+    if letters is .Some(l) { if pictures.len() > 0 { read = read_scans(l, pictures) } }
+    let next: u64 = 0
+    for h in mut held {
+        if h.picture { h.glyphs = read[next].0.clone(); h.edges = read[next].1.clone(); next += 1 }
+        if h.scan { if h.glyphs.len() == 0 { res.scanned.push(h.page + 1) } else { res.read += 1 } }
+        if h.unknown > 20 && h.unknown * 2 > h.glyphs.len() { res.coded.push(h.page + 1) }
+        page_lines(h.glyphs, h.edges, h.page, mut blocks, mut lines)
+    }
+    held.clear()
+    pictures.clear()
+}
+
 fn attempt(data: [u8], spec: str, style: Style, letters: Option<LetterReader>) -> Converted needs { std.tasks.Tasks } fails { pdf.Error } {
     let doc = pdf.parse_doc(data)?
     let pages = pdf.collect_pages(data, mut doc)?
@@ -54,23 +76,26 @@ fn attempt(data: [u8], spec: str, style: Style, letters: Option<LetterReader>) -
     let r = Reader.new()
     let lines: Vec<Line> = []
     let blocks: u64 = 0
-    for p in wanted {
+    let held: Vec<HeldPage> = []
+    let pictures: Vec<PagePicture> = []
+    let pixels: u64 = 0
+    for i in 0..wanted.len() {
+        let p = wanted[i]
         read_page(data, mut doc, mut r, pages[p]) catch { e => { res.failed.push((p + 1, pdf.format_pdf_error(e))) } }
         res.characters += r.glyphs.len()
         res.unknown += r.unknown
-        if (r.glyphs.len() == 0 || style.pictures_only) && r.images > 0 {
-            if letters is .Some(l) {
-                if page_picture(data, mut doc, r.pictures) is .Some(page) {
-                    r.glyphs.clear()
-                    r.edges.clear()
-                    read_scan(l, page, mut r.glyphs, mut r.edges)
-                }
-            }
-            if r.glyphs.len() == 0 { res.scanned.push(p + 1) } else { res.read += 1 }
+        let scan = (r.glyphs.len() == 0 || style.pictures_only) && r.images > 0
+        let picture = false
+        if scan && letters is .Some(_) {
+            let size = pixels_of(data, mut doc, r.pictures)
+            if pixels + size > TOGETHER_PIXELS { finish_pages(letters, mut held, mut pictures, mut res, mut blocks, mut lines); pixels = 0 }
+            if page_picture(data, mut doc, r.pictures) is .Some(page) { pixels += size; pictures.push(move page); picture = true }
         }
-        if r.unknown > 20 && r.unknown * 2 > r.glyphs.len() { res.coded.push(p + 1) }
-        page_lines(r.glyphs, r.edges, p, mut blocks, mut lines)
+        held.push(HeldPage { page: p, glyphs: r.glyphs.clone(), edges: r.edges.clone(), unknown: r.unknown, scan, picture })
+        // Only scans wait for each other.
+        if pictures.len() == 0 || pictures.len() == TOGETHER || held.len() == 16 { finish_pages(letters, mut held, mut pictures, mut res, mut blocks, mut lines); pixels = 0 }
     }
+    finish_pages(letters, mut held, mut pictures, mut res, mut blocks, mut lines)
     for f in r.fonts { res.fonts.push("${f.name}: ${f.used} characters, ${f.unknown} without text, style ${f.flags}, wide ${f.wide}") }
     write_document(move lines, wanted.len(), style, mut res.text)
     res

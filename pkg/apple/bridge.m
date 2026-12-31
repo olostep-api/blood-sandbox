@@ -56,7 +56,7 @@ static VZVirtualMachineConfiguration *configuration(void) {
     config.storageDevices = disks;
     config.bootLoader = loader;
     BOOL compilerImage = selected(1);
-    // Reading a scanned page takes 13-17 CPU seconds, spread over all cores.
+    // Reading a scanned page takes 8-13 CPU seconds, spread over all cores.
     BOOL pdfImage = selected(6);
     NSUInteger cores = MIN(4, NSProcessInfo.processInfo.activeProcessorCount);
     config.CPUCount = compilerImage ? 2 : pdfImage ? cores : 1;

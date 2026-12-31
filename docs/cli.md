@@ -247,7 +247,7 @@ blood-sandbox --json pdf - < scan.pdf
 ~~~
 
 - Headings, lists, tables and columns become Markdown. `--text` gives plain lines instead. Repeated page headers and footers are left out.
-- Pages that are only pictures are read as well (English and other Latin letters, no handwriting). Ten pages took 39 seconds on a MacBook Air (M4), so raise `--timeout` (default 120, at most 600 seconds) or choose `--pages` for a long scan. `--no-ocr` skips them. JBIG2 and JPEG 2000 pictures can't be read yet; the command says so on stderr.
+- Pages that are only pictures are read as well (English and other Latin letters, no handwriting). Ten pages took 24 seconds on a MacBook Air (M4), so raise `--timeout` (default 120, at most 600 seconds) or choose `--pages` for a long scan. `--no-ocr` skips them. JBIG2 and JPEG 2000 pictures can't be read yet; the command says so on stderr.
 - A PDF can have up to 32 MiB, and the output up to 8 MiB. Password-protected files are refused.
 - URLs follow the [same host rules](#blood-browser) as `browser`: public HTTPS only, private addresses blocked, `--allow-host` to restrict redirects.
 - The VM has 4 vCPUs (fewer on a smaller Mac) and 1 GiB. `crawl` doesn't read PDFs yet.

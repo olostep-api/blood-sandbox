@@ -47,6 +47,7 @@ READER := $(shell find reader -name '*.blood')
 reader-check:
 	cd reader && ../$(BLOOD) check
 	cd reader && ../$(BLOOD) test bpdf
+	cd reader && ../$(BLOOD) test bloodonnx
 
 pdf-image: .build/agent .build/blood-pdf
 	python3 images/languages.py --packs pdf

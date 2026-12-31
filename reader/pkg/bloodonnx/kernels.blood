@@ -717,11 +717,15 @@ pub fn apply_epilogue(move x: Tensor, pre_scale: f32, pre_shift: f32, act: i64, 
     let d = std.simd.f32x8.splat(post_shift)
     let one_sixth = std.simd.f32x8.splat(0.16666667f32)
     let half = std.simd.f32x8.splat(0.5f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
     let j = 0u64
     while n - j >= 8u64 {
         let mut_v = std.simd.f32x8.load_slice(yv, j) * a + b
         if act != 0i64 {
-            let gate = std.simd.f32x8.clamp(mut_v * one_sixth + half, 0.0f32, 1.0f32)
+            let g = mut_v * one_sixth + half
+            let low = std.simd.f32x8.select(g < zero, zero, g)
+            let gate = std.simd.f32x8.select(low > one, one, low)
             mut_v = mut_v * gate
         }
         mut_v = mut_v * c + d

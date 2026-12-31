@@ -33,9 +33,9 @@ Measured on a MacBook Air (M4) on December 31, 2026, outside a VM:
 | 50 made scans of 10 pages | The exact text | 98.3-99.1% |
 | 5 real scans, 19,269 words | Apple's text recognition | 93.9% (87-98% per file) |
 
-Apple's results contain mistakes too, so those two rows show agreement, not accuracy. A scanned page took 1.5 s on a cool machine, 3-5 s on a warm one, and 144 MB of memory.
+Apple's results contain mistakes too, so those two rows show agreement, not accuracy. Eight scanned pages took 12 s and 243 MB of memory, on battery in Low Power Mode. Up to four scanned pages are read together; a page with a huge picture is read alone, to save memory.
 
-Inside a VM on the same Mac, the 36 text PDFs and the first two pages of ten real files gave exactly the same output. Startup and cleanup add about 0.7 s, and ten scanned pages took 39 s.
+Inside a VM on the same Mac, the 36 text PDFs and the first two pages of ten real files gave exactly the same output. Startup and cleanup add about 0.7 s, and ten scanned pages took 24 s.
 
 ## Layout
 
@@ -44,4 +44,4 @@ Inside a VM on the same Mac, the 36 text PDFs and the first two pages of ten rea
 | `pkg/bpdf` | The reader. `content` and `fonts` find the letters, `layout`, `grid` and `markdown` arrange them; `pictures`, `lines_of_ink` and `letters` read scans |
 | `pkg/pdf` | Blood's own PDF package at v0.0.23, without its tests |
 | `pkg/image` | The JPEG decoder from Blood's `image` package at v0.0.23 |
-| `pkg/bloodonnx` | Runs the letter model. From kishorek/bloodonnx at `74c4abde`, changed to borrow weights and free results early (700 MB to 144 MB a page) |
+| `pkg/bloodonnx` | Runs the letter model. From kishorek/bloodonnx at `74c4abde`, changed to borrow weights and free results early, with faster convolutions (`pointwise`, `depthwise`), which `conv_tests` checks against the definition |

@@ -96,7 +96,7 @@ def launch(name, base, uid, names):
         os.link(ROOT / asset, root / asset)
     cpus, memory = (2, 3072) if 'blood' in names else (1, 512)
     if names == ['base', 'pdf']:
-        # Reading a scanned page takes 13-17 CPU seconds, spread over all cores.
+        # Reading a scanned page takes 8-13 CPU seconds, spread over all cores.
         cpus, memory = 4, 1024
     config = {
         'machine-config': {'vcpu_count': cpus, 'mem_size_mib': memory},

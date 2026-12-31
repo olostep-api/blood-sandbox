@@ -27,7 +27,7 @@ The playground owns one Blood-only lease. The terminal editor holds the current 
 
 ## PDF reader
 
-`reader/` is a separate Blood workspace, so its vendored libraries stay out of the core's dependency check. The build cross-compiles it to one static guest program, like the agent, and puts it on the `pdf` disk with a digest-pinned letter model. `pkg/cli/pdf.py` admits the bytes (a regular file, stdin or one policy-checked HTTPS document), then streams them to `blood-pdf` through Stream. The host checks only the size and signature; parsing happens as the unprivileged guest user. The agent gives this one program a higher CPU limit, because a scanned page needs 13-17 CPU seconds. The host deadline still bounds the VM.
+`reader/` is a separate Blood workspace, so its vendored libraries stay out of the core's dependency check. The build cross-compiles it to one static guest program, like the agent, and puts it on the `pdf` disk with a digest-pinned letter model. `pkg/cli/pdf.py` admits the bytes (a regular file, stdin or one policy-checked HTTPS document), then streams them to `blood-pdf` through Stream. The host checks only the size and signature; parsing happens as the unprivileged guest user. The agent gives this one program a higher CPU limit, because a scanned page needs 8-13 CPU seconds. The host deadline still bounds the VM.
 
 ## Named leases
 

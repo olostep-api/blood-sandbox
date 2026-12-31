@@ -65,7 +65,8 @@ pub fn conv_f32(x: Tensor, w: Tensor, bias: Tensor, spec: ConvSpec) -> Tensor fa
     let bv = bias.f.view_of()
     // Fast path: 1x1 stride 1, no padding, no dilation.
     if kh == 1u64 && kw == 1u64 && spec.sh == 1u64 && spec.sw == 1u64 && spec.pt == 0i64 && spec.pb == 0i64 && spec.pl == 0i64 && spec.pr == 0i64 && spec.dh == 1u64 && spec.dw == 1u64 {
-        conv_1x1(xv, wv, bv, mut yv, n, cin, cout, h * wd, g, cin_g, cout / g)
+        if g == 1u64 { conv_packed(xv, wv, bv, mut yv, n, cin, cout, 1, h * wd, 1, 1, 1, h * wd, spec) }
+        else { conv_1x1(xv, wv, bv, mut yv, n, cin, cout, h * wd, g, cin_g, cout / g) }
         return out
     }
     // Fast path: 3x3 stride-1 regular convolution via per-row im2col + GEMM.
@@ -75,10 +76,13 @@ pub fn conv_f32(x: Tensor, w: Tensor, bias: Tensor, spec: ConvSpec) -> Tensor fa
     }
     // Fast path: depthwise convolution (groups == Cin == Cout, one input channel per group).
     if g == cin && cout == cin && cin_g == 1u64 {
-        conv_depthwise(xv, wv, bv, mut yv, n, cin, h, wd, kh, kw, oh, ow, spec)
+        if spec.sw == 1u64 && spec.dh == 1u64 && spec.dw == 1u64 && ow >= 8u64 && spec.pl >= 0i64 && spec.pr >= 0i64 && spec.pt >= 0i64 && spec.pb >= 0i64 {
+            conv_depthwise_rows(xv, wv, bv, mut yv, n, cin, h, wd, kh, kw, oh, ow, spec)
+        } else { conv_depthwise(xv, wv, bv, mut yv, n, cin, h, wd, kh, kw, oh, ow, spec) }
         return out
     }
-    conv_generic(xv, wv, bv, mut yv, n, cin, cout, h, wd, kh, kw, oh, ow, spec)
+    if g == 1u64 { conv_packed(xv, wv, bv, mut yv, n, cin, cout, h, wd, kh, kw, oh, ow, spec) }
+    else { conv_generic(xv, wv, bv, mut yv, n, cin, cout, h, wd, kh, kw, oh, ow, spec) }
     out
 }
 
