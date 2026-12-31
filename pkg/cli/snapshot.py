@@ -35,6 +35,10 @@ class _SnapshotBlocked(_SnapshotError):
     """Distinguish a denied asset or redirect from an unavailable one."""
 
 
+class _SnapshotPdf(_SnapshotError):
+    """A page address that serves a PDF."""
+
+
 def _snapshot_url(value, base=None):
     import re
     from urllib.parse import urljoin, urlsplit
@@ -98,6 +102,8 @@ def _snapshot_body(response, limit, kind):
         raise _SnapshotError('snapshot request failed')
     if (len(headers.get_all('Content-Type', [])) != 1
             or headers.get_content_type() not in MEDIA_TYPES[kind]):
+        if kind == 'html' and headers.get_content_type() in ('application/pdf', 'application/x-pdf'):
+            raise _SnapshotPdf('expected an HTML document')
         raise _SnapshotError({'html': 'expected an HTML document', 'pdf': 'expected a PDF document'}
                              .get(kind, 'unexpected asset type'))
     if response.getheader('Content-Encoding', 'identity').lower() != 'identity':

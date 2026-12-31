@@ -22,7 +22,7 @@ COMMANDS = {
     'destroy': 'ID',
     'scrape': 'URL [--no-js] [-o PAGE.md] [--screenshot PAGE.png] [--html-only] [--allow-host HOST ... | --allow-all-hosts]',
     'map': 'URL [--no-js] [--limit N] [--max-depth N] [--concurrency N] [--delay-ms N] [--timeout SEC] [--max-download-mib N] [-o links.txt] [--allow-host HOST ... | --allow-all-hosts]',
-    'crawl': 'URL [--no-js] [--limit N] [--max-depth N] [--concurrency N] [--delay-ms N] [--timeout SEC] [--max-download-mib N] [--resume DIR] [-o pages.jsonl] [--allow-host HOST ... | --allow-all-hosts]',
+    'crawl': 'URL [--no-js] [--limit N] [--max-depth N] [--concurrency N] [--delay-ms N] [--timeout SEC] [--max-download-mib N] [--resume DIR] [--pdf] [--pdf-pages N] [-o pages.jsonl] [--allow-host HOST ... | --allow-all-hosts]',
     'pdf': 'FILE|URL|- [--pages 1-3,7] [--text] [--no-ocr] [--timeout SEC] [-o PAGE.md] [--allow-host HOST ... | --allow-all-hosts]',
     'browser': ("screenshot|markdown (URL [--allow-host HOST_OR_*.DOMAIN ... | --allow-all-hosts] "
                 '[--html-only] | - | --session ID --file NAME) '
@@ -74,6 +74,7 @@ def browser(args, result, verb='browser', stream=None):
     else:
         parser.add_argument('source')
         parser.set_defaults(action='markdown' if verb == 'scrape' else verb, session=None, file=None)
+    parser.set_defaults(pdf=False)
     parser.add_argument('--no-js', action='store_true')
     parser.add_argument('--allow-host', action='append')
     parser.add_argument('--allow-all-hosts', action='store_true')
@@ -87,6 +88,8 @@ def browser(args, result, verb='browser', stream=None):
         parser.add_argument('--max-download-mib', type=int, default=512)
         if verb == 'crawl':
             parser.add_argument('--resume', metavar='DIR')
+            parser.add_argument('--pdf', action='store_true')
+            parser.add_argument('--pdf-pages', type=int)
     else:
         parser.add_argument('--html-only', action='store_true')
         parser.add_argument('--screenshot')
@@ -105,6 +108,8 @@ def browser(args, result, verb='browser', stream=None):
                 raise ValueError(f"{verb} --{flag.replace('_', '-')} accepts {low}-{high}")
         if verb == 'crawl' and opt.resume is not None and (not opt.resume or opt.output == '-'):
             raise ValueError('crawl --resume DIR requires -o FILE')
+        if verb == 'crawl' and opt.pdf_pages is not None and not (opt.pdf and 1 <= opt.pdf_pages <= 1000):
+            raise ValueError('crawl --pdf-pages accepts 1-1000 and requires --pdf')
     if not re.fullmatch('[1-9][0-9]?', opt.max_html_mib) or int(opt.max_html_mib) * MIB > HTML_MAX:
         raise ValueError('--max-html-mib accepts 1-16 (default 10 MiB)')
     limit = int(opt.max_html_mib) * MIB
@@ -127,6 +132,8 @@ def browser(args, result, verb='browser', stream=None):
 
     if opt.source and opt.source != '-' and opt.session is None and opt.file is None:
         check = invoke(['doctor', '--languages', 'none', '--browser'])
+        if not check[0] and opt.pdf:
+            check = invoke(['__pdf', 'check'])
         if check[0]:
             return check
         result['input'] = 'https'

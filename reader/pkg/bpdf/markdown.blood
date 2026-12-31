@@ -8,6 +8,8 @@ pub struct Style {
     pub keep_repeats: bool,
     /// Read scans by their pictures even if they hold a text layer.
     pub pictures_only: bool,
+    /// Read at most this many of the chosen pages. 0 reads all.
+    pub first: u64,
 }
 
 fn put(mut out: std.bytes.Bytes, text: [u32]) { for c in text { let _ = out.push_scalar(c) } }

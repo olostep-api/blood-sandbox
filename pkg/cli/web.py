@@ -3,11 +3,12 @@ import threading
 import time
 
 PAGE_LINKS = r"""
-(() => {
+((pdf) => {
   const links = new Set();
   let size = 0;
   for (const a of document.querySelectorAll('a[href]')) {
-    if (a.hasAttribute('download') || /(^|\s)nofollow(\s|$)/i.test(a.rel)) continue;
+    if (/(^|\s)nofollow(\s|$)/i.test(a.rel)) continue;
+    if (a.hasAttribute('download') && !(pdf && /\.pdf$/i.test(a.pathname))) continue;
     const url = a.href;
     if (typeof url !== 'string' || !url.startsWith(location.origin + '/')) continue;
     const key = url.split('#')[0];
@@ -17,7 +18,7 @@ PAGE_LINKS = r"""
     if (links.size >= 1024 || size >= 262144) break;
   }
   return Array.from(links);
-})()
+})
 """
 
 
@@ -29,7 +30,11 @@ NON_HTML = ('.pdf', '.txt', '.json', '.xml', '.csv', '.zip', '.gz', '.tar', '.mp
             '.webm', '.mov', '.jpg', '.jpeg', '.svg', '.png', '.gif', '.webp', '.css', '.js')
 
 
-def page_links(url, candidates):
+def is_pdf(parts):
+    return parts.path.lower().endswith('.pdf')
+
+
+def page_links(url, candidates, pdf=False):
     # The DOM filter saves bytes. Only this host-side check establishes scope.
     base = _snapshot_url(url)
     if not isinstance(candidates, list) or len(candidates) > 1024:
@@ -43,7 +48,7 @@ def page_links(url, candidates):
             parts = _snapshot_url(value)
         except ValueError:
             continue
-        if parts.path.lower().endswith(NON_HTML):
+        if parts.path.lower().endswith(NON_HTML) and not (pdf and is_pdf(parts)):
             continue
         key = page_key(parts)
         if parts.hostname == base.hostname and key not in seen:

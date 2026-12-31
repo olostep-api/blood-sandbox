@@ -122,7 +122,7 @@ crawl for --concurrency, --delay-ms, --timeout and --max-download-mib.
 Requires the browser pack. See help browser for host rules.
 """,
         "crawl" => """
-Usage: blood-sandbox crawl URL [--limit N] [--max-depth N] [--no-js] [-o pages.jsonl]
+Usage: blood-sandbox crawl URL [--limit N] [--max-depth N] [--no-js] [--pdf] [-o pages.jsonl]
 
 Stream same-host pages in breadth-first order as JSON Lines. Blood Browser
 runs page scripts unless you pass --no-js. Checks robots.txt. Disposable
@@ -135,10 +135,13 @@ VMs rotate during long crawls. Use only trusted sites you may crawl.
   --timeout SEC         1-3600 seconds for the crawl (default 600)
   --max-download-mib N  1-2048 MiB network budget (default 512)
   --resume DIR          Save or reuse private checkpoints; requires -o
+  --pdf                 Also read linked PDFs on the same host, scans included
+  --pdf-pages N         1-1000 pages of each PDF (default 50)
 
 Each record is limited to 1 MiB. Use -o FILE for large --json crawls:
 the single JSON response has a 1 MiB stdout limit. FILE must be new.
-Requires the browser pack. --allow-host HOST and --allow-all-hosts apply
+Requires the browser pack, and the pdf pack for --pdf (source builds only:
+make build PACKS=browser,pdf). --allow-host HOST and --allow-all-hosts apply
 to seed redirects and assets, never expanding which links are followed.
 """,
         "pdf" => """

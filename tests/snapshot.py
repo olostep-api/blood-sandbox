@@ -408,7 +408,7 @@ class CrawlOrderTest(unittest.TestCase):
                 return parts.path.encode(), None
 
         opt = SimpleNamespace(source=site + '/', max_depth=1, limit=7, concurrency=2, delay_ms=0,
-                              resume=None, timeout=60, max_download_mib=1, output='-')
+                              resume=None, timeout=60, max_download_mib=1, output='-', pdf=False)
         crawl = ns['Crawl'](opt, 1 << 20, None, None)
         crawl.scope.rules['example.com'] = []
         crawl.batch(Browser())
@@ -478,7 +478,7 @@ class CrawlRecoveryTest(unittest.TestCase):
 
         ns['run_browser'] = run_browser
         opt = SimpleNamespace(source=self.site + '/', max_depth=1, limit=pages + 1, concurrency=tabs,
-                              delay_ms=0, resume=None, timeout=60, max_download_mib=1, output='-')
+                              delay_ms=0, resume=None, timeout=60, max_download_mib=1, output='-', pdf=False)
         crawl = ns['Crawl'](opt, 1 << 20, None, None)
         crawl.scope.rules['example.com'] = []
         result = {}

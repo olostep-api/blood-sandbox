@@ -8,6 +8,8 @@ import time
 
 
 CRAWL_BATCH = 100
+# Text of finished pages that may wait in memory behind a slow PDF.
+HELD_TEXT = 32 << 20
 CRAWL_WINDOW = 8  # Finished pages per tab held back so output stays in discovery order.
 CRAWL_ATTEMPTS = 3  # Browser VMs a page may break before it is recorded as an error.
 
@@ -72,6 +74,11 @@ class Crawl:
         self.attempts = {}
         self.give_up = set()
         self.claimed = {}
+        # A PDF can take longer to read than a browser VM lives. Its place in the
+        # output is kept in this queue while later pages load.
+        self.pdfs = CrawlPdfs(self) if opt.pdf else None
+        self.held = deque()
+        self.held_size = self.written = 0
 
     def visit(self, browser, url, depth):
         if url in self.give_up:
@@ -93,6 +100,12 @@ class Crawl:
         except _SnapshotError as error:
             if not depth:
                 raise
+            if self.pdfs and isinstance(error, _SnapshotPdf):
+                # Let the PDF download claim the same addresses.
+                with self.scope.lock:
+                    self.scope.visited.difference_update(claimed)
+                claimed.clear()
+                return self.pdfs.submit(url, depth), []
             return dict(url=url, depth=depth, error=str(error)), []
         final = _snapshot_url(page['url'])
         if not depth:
@@ -101,13 +114,10 @@ class Crawl:
         return row, page.get('links', [])
 
     def record(self, url, row, links, *, replay=False):
-        line = (json.dumps(row, ensure_ascii=False) + '\n').encode()
-        if len(line) > MIB:
-            raise BrowserLimit('crawl record exceeds 1 MiB')
-        if self.stream is None and self.size + len(line) > MIB:
-            raise BrowserLimit('JSON stdout exceeds 1 MiB; use crawl -o FILE')
+        # `row` is a Future for a PDF that is still being read. It has no links,
+        # so the pages behind it can be scheduled and loaded meanwhile.
         added = []
-        if row['depth'] < self.opt.max_depth:
+        if links and row['depth'] < self.opt.max_depth:
             for link in links:
                 if len(self.scheduled) >= 2 * self.opt.limit:
                     break
@@ -115,6 +125,36 @@ class Crawl:
                     self.scheduled.add(link)
                     self.pending.append((link, row['depth'] + 1))
                     added.append(link)
+        self.count += 1
+        self.held.append((url, row, added, replay))
+        self.held_size += self.row_size(row)
+        self.flush()
+
+    @staticmethod
+    def row_size(row):
+        return len(row.get('markdown', '')) if isinstance(row, dict) else 0
+
+    def flush(self, room=None):
+        """Write finished rows in order. With `room`, wait for PDFs until the held text fits."""
+        while self.held:
+            url, row, added, replay = self.held[0]
+            size = self.row_size(row)
+            if not isinstance(row, dict):
+                if not row.done() and (room is None or self.held_size <= room):
+                    return
+                row = row.result()
+                if self.budget.failure():
+                    return
+            self.held.popleft()
+            self.held_size -= size
+            self.write(url, row, added, replay)
+
+    def write(self, url, row, added, replay):
+        line = (json.dumps(row, ensure_ascii=False) + '\n').encode()
+        if len(line) > MIB:
+            raise BrowserLimit('crawl record exceeds 1 MiB')
+        if self.stream is None and self.size + len(line) > MIB:
+            raise BrowserLimit('JSON stdout exceeds 1 MiB; use crawl -o FILE')
         if self.opt.resume and not replay:
             with new_artifact(self.checkpoint()) as dest:
                 dest.write(json.dumps([url, row, added], ensure_ascii=False).encode())
@@ -123,12 +163,12 @@ class Crawl:
         else:
             self.stream.write(line)
             self.stream.flush()
-        self.count += 1
+        self.written += 1
         self.failed += 'error' in row
         self.size += len(line)
 
     def checkpoint(self):
-        return os.path.join(self.opt.resume, f'{self.count:04}.json')
+        return os.path.join(self.opt.resume, f'{self.written:04}.json')
 
     def restore(self, stack):
         # Explicit, caller-owned local state only. No cookies, browser data,
@@ -154,7 +194,8 @@ class Crawl:
                 return json.loads(src.read(2 * MIB))
 
         settings = {k: v for k, v in vars(self.opt).items() if k not in
-                    ('resume', 'output', 'concurrency', 'delay_ms', 'max_download_mib', 'timeout')}
+                    ('resume', 'output', 'concurrency', 'delay_ms', 'max_download_mib', 'timeout')
+                    and (self.opt.pdf or k not in ('pdf', 'pdf_pages'))}
         marker = os.path.join(directory, 'crawl.json')
         with os.scandir(fd) as entries:
             empty = next(entries, None) is None
@@ -172,13 +213,15 @@ class Crawl:
             final = _snapshot_url(row['url'])
             if (url != expected or row['depth'] != depth or final.hostname != self.scope.host
                     or not isinstance(row.get('markdown', row.get('error')), str)
-                    or page_links(final.geturl(), added) != added):
+                    or page_links(final.geturl(), added, self.opt.pdf) != added):
                 raise ValueError('invalid crawl checkpoint')
             self.scope.visited.update((page_key(_snapshot_url(url)), page_key(final)))
             self.record(url, row, added, replay=True)
 
     def discard_seen(self):
         while self.pending and self.scope.seen(self.pending[0][0]):
+            if self.pdfs and self.pending[0][0] in self.pdfs.jobs:
+                break  # Requeued with its VM's pages; the PDF itself is still being read.
             self.pending.popleft()
 
     def batch(self, browser):
@@ -186,7 +229,7 @@ class Crawl:
         # output or take the last link slots. A free tab starts the next page
         # while an older, slower page is still loading (no head-of-line wait);
         # finished pages wait in a bounded window until their turn.
-        from concurrent.futures import FIRST_COMPLETED, wait
+        from concurrent.futures import FIRST_COMPLETED, Future, wait
         active = deque()
         stop = min(self.opt.limit, self.count + CRAWL_BATCH)
         rotate_at = time.monotonic() + 7
@@ -209,8 +252,13 @@ class Crawl:
                        and browser.has_capacity() and time.monotonic() < rotate_at
                        and len(loading) * self.scope.delay < 4):
                     url, depth = self.pending.popleft()
-                    active.append((url, depth, tabs.submit(self.visit, browser, url, depth)))
-                    loading.append(active[-1][2])
+                    if self.pdfs and self.pdfs.owns(url):
+                        task = Future()
+                        task.set_result((self.pdfs.submit(url, depth), []))
+                    else:
+                        task = tabs.submit(self.visit, browser, url, depth)
+                        loading.append(task)
+                    active.append((url, depth, task))
                     self.discard_seen()
                 if not active:
                     break
@@ -253,6 +301,11 @@ class Crawl:
                 break
             if failure := self.budget.failure():
                 return failure
+            if self.pdfs and self.pdfs.owns(self.pending[0][0]):
+                url, depth = self.pending.popleft()
+                self.record(url, self.pdfs.submit(url, depth), [])
+                continue
+            self.flush(HELD_TEXT)
             before = self.count
             self.boots += 1
             status, phase, _, err, _ = run_browser(self.opt, self.allowed, self.batch, crawl=self.budget)
@@ -267,6 +320,11 @@ class Crawl:
                 return status, phase, b'', err
             if self.count == before:
                 return 124, 'timeout', b'', b'insufficient time remaining to start a page\n'
+        self.flush(-1)
+        if failure := self.held and self.budget.failure():
+            return failure
+        if self.pdfs:
+            result.update(pdfs=len(self.pdfs.jobs))
         result.update(count=self.count, failed=self.failed, bytes=self.size, vms=self.boots,
                       downloadBytes=self.opt.max_download_mib * MIB - self.budget.remaining,
                       mediaType='application/x-ndjson')
@@ -317,7 +375,12 @@ def site_crawl(opt, limit, allowed, result, stream=None):
                 crawl.restore(stack)
             except (LookupError, TypeError, ValueError, RecursionError, BrowserLimit) as error:
                 raise ValueError('invalid or incompatible crawl checkpoint') from error
-        outcome = crawl.run(result)
+        if crawl.pdfs:
+            stack.callback(crawl.pdfs.stop)
+        try:
+            outcome = crawl.run(result)
+        except BrowserLimit as error:
+            outcome = 125, 'truncated', b'', (str(error) + '\n').encode()
         if not outcome[0] and opt.output != '-':
             os.link(crawl.stream.name, opt.output)
             result['path'] = opt.output

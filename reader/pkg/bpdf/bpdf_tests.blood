@@ -26,7 +26,7 @@ fn page(content: str) -> Vec<u8> {
 }
 
 fn md(content: str) -> str needs { std.tasks.Tasks } fails { pdf.Error } {
-    let res = convert(page(content).view_of(), "", Style { markdown: true, keep_repeats: false, pictures_only: false }, .None)?
+    let res = convert(page(content).view_of(), "", Style { markdown: true, keep_repeats: false, pictures_only: false, first: 0 }, .None)?
     res.text.clone().into_str_lossy()
 }
 
@@ -124,7 +124,7 @@ test "sideways text is read too" {
 
 test "a file that is no PDF fails cleanly" {
     let failed = try {
-        let _ = provide { std.tasks.PoolTasks } { convert("this is not a pdf at all, just words", "", Style { markdown: true, keep_repeats: false, pictures_only: false }, .None)? }
+        let _ = provide { std.tasks.PoolTasks } { convert("this is not a pdf at all, just words", "", Style { markdown: true, keep_repeats: false, pictures_only: false, first: 0 }, .None)? }
         false
     } catch { _ => true }
     assert failed

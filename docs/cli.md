@@ -233,9 +233,23 @@ blood-sandbox crawl https://docs.olostep.com --limit 1000 --max-depth 3 \
 - `--timeout` sets the wall budget in seconds (default 600, range 1–3600). `--max-download-mib` limits HTTP response bytes across documents, robots, redirects and assets (default 512, range 1–2048). Browser VMs rotate after at most 100 pages or sooner as time or transport limits approach. Heavy pages can still exceed a VM limit; reduce concurrency. Assets are counted per page, including cache hits.
 - `--resume DIR` requires `-o FILE` outside that directory. Use a new private directory and the final seed hostname (no cross-host seed redirects in resume mode). Rerun the same command after interruption; you may adjust concurrency, pacing or budgets. Completed records including errors are reused. Pending requests can repeat. Budgets reset per invocation. Checkpoints contain page content and links, remain after success and must be trusted. Use a new state directory and output file to refresh.
 
-Discovery ignores fragments, self-links, `nofollow`, download links and common non-HTML extensions. The browser samples up to 1,024 unique links or about 256 KiB of URL characters per page. Query strings remain distinct. `--allow-host` and `--allow-all-hosts` control the starting URL, redirects and assets. **Neither expands traversal** beyond the final starting hostname. Use only trusted sites you have permission to crawl.
+Discovery ignores fragments, self-links, `nofollow`, download links and common non-HTML extensions (PDFs too, unless `crawl --pdf` is given). The browser samples up to 1,024 unique links or about 256 KiB of URL characters per page. Query strings remain distinct. `--allow-host` and `--allow-all-hosts` control the starting URL, redirects and assets. **Neither expands traversal** beyond the final starting hostname. Use only trusted sites you have permission to crawl.
 
 `crawl` outputs JSON Lines with `url`, `depth`, `markdown` and `assets` on success. A failed child fetch produces an `error` record instead. A failed starting page, VM failure or exhausted job budget fails the command. Plain stdout flushes complete lines, so check the exit status even after receiving results. v0.1.11 caps **each JSON line** at 1 MiB. `-o` streams to a private temporary file and publishes a new file only on success. Use `--json crawl ... -o FILE` for large agent jobs: the single JSON response still limits inline stdout to 1 MiB. Check `count`, `failed`, `vms` and `downloadBytes`. The persistent `agent` cannot initiate web jobs.
+
+#### PDFs in a crawl
+
+~~~sh
+blood-sandbox crawl https://example.com/papers --limit 50 --pdf -o papers.jsonl
+~~~
+
+With `--pdf`, `crawl` also reads the PDFs it finds on the same host, scanned pages included. It needs the `browser` and `pdf` packs: `make build PACKS=browser,pdf`.
+
+- A PDF counts towards `--limit` and gets one line with `kind: "pdf"`, `pages` (how many it has) and `markdown`. Addresses without `.pdf` work too. The starting page itself must be HTML.
+- Each PDF is read in its own fresh VM, one at a time, while the browser VM keeps loading pages. Output stays in discovery order, so lines behind a slow PDF appear once it is done.
+- `--pdf-pages` limits the pages read from each PDF (default 50). A PDF with more pages, or more text than fits in a 1 MiB line, has `truncated: true`.
+- A damaged or password-protected PDF, one over 32 MiB, one that takes over 300 seconds, or one that no longer fits in `--timeout` gets an `error` line and the crawl goes on. With `--resume`, running out of time ends the crawl instead, so a rerun can read the rest.
+- [robots.txt](../SECURITY.md#host-side-html-imports), `--delay-ms` and `--max-download-mib` apply to PDFs as well.
 
 ### PDF to Markdown
 
@@ -251,7 +265,7 @@ blood-sandbox --json pdf - < scan.pdf
 - Pages that are only pictures are read as well (English and other Latin letters, no handwriting). Ten pages took 24 seconds on a MacBook Air (M4), so raise `--timeout` (default 120, at most 600 seconds) or choose `--pages` for a long scan. `--no-ocr` skips them. If a picture can't be decoded, the command says so on stderr.
 - A PDF can have up to 32 MiB, and the output up to 8 MiB. Password-protected files are refused.
 - URLs follow the [same host rules](#blood-browser) as `browser`: public HTTPS only, private addresses blocked, `--allow-host` to restrict redirects.
-- The VM has 4 vCPUs (fewer on a smaller Mac) and 1 GiB. `crawl` doesn't read PDFs yet.
+- The VM has 4 vCPUs (fewer on a smaller Mac) and 1 GiB. `crawl --pdf` [reads linked PDFs](#pdfs-in-a-crawl).
 
 ### Render your own HTML
 

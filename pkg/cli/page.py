@@ -116,6 +116,8 @@ class Browser:
                 data, final = document.result()
                 if not data or b'\0' in data:
                     raise ValueError('expected nonempty HTML without NUL')
+            except _SnapshotPdf:
+                raise
             except ValueError as error:
                 raise _SnapshotError(str(error)) from None
             policy = self.allowed if self.allowed is not None else {final.hostname}
@@ -261,7 +263,7 @@ class Page:
         if opt.action != 'screenshot':
             world = self.call('Page.createIsolatedWorld', frameId=self.frame, worldName='sandbox')
             if opt.action == 'map' or links:
-                result['links'] = page_links(url, self.evaluate(world, PAGE_LINKS))
+                result['links'] = page_links(url, self.evaluate(world, PAGE_LINKS + f'({int(opt.pdf)})'), opt.pdf)
             if opt.action != 'map':
                 text = self.evaluate(world, PAGE_MARKDOWN).encode('utf-8')
         if opt.action == 'screenshot' or opt.screenshot:

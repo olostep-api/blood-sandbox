@@ -1,4 +1,11 @@
 """PDF to Markdown. The host only moves bytes; the file is parsed inside the VM."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import math
+import re
+import subprocess
+import threading
+import time
 
 PDF_OUTPUT = 8 * MIB
 
@@ -86,3 +93,90 @@ def read_pdf(args, result):
         result['path'] = opt.output
         out = b''
     return status, phase, out, err[:MIB]
+
+
+PDF_PAGES = 50
+PDF_SECONDS = 300
+
+
+class CrawlPdfs:
+    """The PDFs of one crawl: a few downloads at a time, and one reader VM."""
+
+    def __init__(self, crawl):
+        self.crawl = crawl
+        self.jobs = {}
+        self.context = SnapshotPool()
+        self.context.crawl = crawl.budget
+        # Leave time to write the results. A PDF that doesn't fit gets an error
+        # row. With --resume the crawl ends at its deadline, and a rerun retries it.
+        self.deadline = crawl.budget.deadline - (0 if crawl.opt.resume else 3)
+        self.pool = ThreadPoolExecutor(max_workers=min(4, crawl.opt.concurrency))
+        self.reader = threading.Lock()
+        self.proc = None
+        self.stopped = False
+
+    def owns(self, url):
+        return url in self.jobs or is_pdf(_snapshot_url(url))
+
+    def submit(self, url, depth):
+        if url not in self.jobs:
+            self.jobs[url] = self.pool.submit(self.read, url, depth)
+        return self.jobs[url]
+
+    def read(self, url, depth):
+        row = dict(url=url, depth=depth, kind='pdf')
+        try:
+            data, final = _fetch(url, PDF_LIMIT, self.crawl.allowed, 'pdf', deadline=self.deadline,
+                                 context=self.context, check_page=self.crawl.scope.check)
+            if b'%PDF-' not in data[:1024]:
+                raise ValueError('not a PDF')
+            with self.reader:
+                text = self.convert(data)
+        except (ValueError, OSError) as error:
+            late = time.monotonic() >= self.deadline
+            return dict(row, error='no time left in the crawl to read this PDF' if late else str(error))
+        return fit_row(dict(row, url=page_key(final), **text))
+
+    def convert(self, data):
+        seconds = min(PDF_SECONDS, math.ceil(self.deadline - time.monotonic()))
+        if seconds < 1:
+            raise ValueError
+        first = self.crawl.opt.pdf_pages or PDF_PAGES
+        with runner(['__pdf', str(seconds), 'blood-pdf', '--ocr', '/tools/pdf', '--first', str(first), '--stats', '-'],
+                    stdin=subprocess.PIPE, stderr=subprocess.PIPE) as (proc, phase):
+            self.proc = proc
+            if self.stopped:
+                proc.kill()
+            out, err = proc.communicate(data)
+            stage = phase.read(32)
+        self.proc = None
+        if proc.returncode:
+            reason = re.search(rb'^bpdf: -: ([ -~]{1,200})', err, re.M)
+            raise ValueError(f'PDF not read within {seconds} seconds' if stage == b'timeout' else
+                             'PDF text exceeds the output limit' if stage == b'truncated' else
+                             'could not read the PDF: ' + reason[1].decode() if stage == b'execution' and reason else
+                             'could not read the PDF')
+        row = dict(markdown=out.decode('utf-8', 'replace'))
+        if pages := re.search(rb'^pages ([0-9]{1,9}),', err, re.M):
+            row['pages'] = int(pages[1])
+            if row['pages'] > first:
+                row['truncated'] = True
+        return row
+
+    def stop(self):
+        self.stopped = True
+        if any(not job.done() for job in self.jobs.values()):
+            # Only after a failure or an interrupt: end downloads and the reader VM.
+            self.crawl.budget.remaining = -1
+            if proc := self.proc:
+                proc.kill()
+        self.pool.shutdown(cancel_futures=True)
+        self.context.close()
+
+
+def fit_row(row):
+    """Shorten the text until the JSON line fits, and say so."""
+    while (size := len(json.dumps(row, ensure_ascii=False).encode())) >= MIB:
+        text = row['markdown'][:int(len(row['markdown']) * MIB / size * 0.99)]
+        row.update(markdown=text[:text.rfind('\n') + 1] or text, truncated=True)
+    return row
