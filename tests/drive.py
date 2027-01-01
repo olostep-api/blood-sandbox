@@ -37,7 +37,7 @@ case "$url" in
 esac
 X
 printf 'started\nL\nP {}\n'
-exec busybox nc -lk -s 127.0.0.1 -p 8080 -e sh /work/page.sh
+exec busybox nc -lk -s localhost -p 8080 -e sh /work/page.sh
 '''
 
 
@@ -57,10 +57,12 @@ class DriveTest(unittest.TestCase):
 
     def test_only_loopback(self):
         for url in ('https://127.0.0.1/', 'http://example.com/', 'http://127.0.0.1@example.com/', 'file:///etc/passwd',
-                    'http://user@127.0.0.1/', 'http://169.254.169.254/', 'http://127.0.0.1:99999/', '/login', 7):
+                    'http://user@127.0.0.1/', 'http://169.254.169.254/', 'http://127.0.0.1:99999/', 'http://127.0.0.1/',
+                    'http://localhost:1023/', '/login', 7):
             with self.assertRaises(ValueError, msg=url):
                 scope['drive_steps']([{'action': 'open', 'url': url}])
-        for url in ('//example.com/', 'https://example.com/'):
+        self.assertEqual(scope['drive_steps']([{'action': 'open', 'url': 'http://localhost:1024/'}])[1], 1024)
+        for url in ('//example.com/', 'https://example.com/', 'http://localhost:80/'):
             with self.assertRaises(ValueError, msg=url):
                 scope['drive_steps']([{'action': 'open', 'url': URL}, {'action': 'open', 'url': url}])
 
@@ -117,6 +119,7 @@ def vm():
     call('create', '--name', name, '--ttl', '3m', '--languages', 'none', '--browser')
     try:
         call('write', name, 'app.sh', source=APP)
+        assert call('exec', name, '--', 'cat', '/etc/hosts')['stdout'] == '127.0.0.1 localhost\n'
         page = drive(first, dict(action='click', target='a'), dict(action='fill', target='input', value='ada'),
                      dict(action='select', target='select', value='admin'), dict(action='click', target='button'),
                      dict(action='expect', target='h1', text='user=ada&role=admin'),
@@ -138,6 +141,8 @@ def vm():
         # A page that never yields must not cost the session.
         drive(first, dict(action='open', url='/loop'), dict(action='click', target='button'), status=1)
         assert 'boom' in drive(first, start='echo boom; exit 3', status=1)['stderr']
+        local = drive(dict(action='open', url='http://localhost:8080/'), dict(action='click', target='a'))
+        assert local['title'] == 'Login' and local['url'] == 'http://localhost:8080/login', local
         assert drive(first)['title'] == 'Home', 'the session must survive every failure above'
     finally:
         call('destroy', name)

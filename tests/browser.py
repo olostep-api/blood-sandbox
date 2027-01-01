@@ -140,8 +140,11 @@ def asset_render():
         runner = scope['runner']
 
         def stalled(cmd, **kwargs):
-            # A renderer that never answers even the first target command.
-            return runner(['__render', 'sh', '-ec', 'cat >/dev/null'], **kwargs)
+            # A renderer that never answers even the first target command. Leave the
+            # doctor check alone: it inherits stdin, so cat would wait on a terminal.
+            if cmd[0] == '__render':
+                cmd = ['__render', 'sh', '-ec', 'cat >/dev/null']
+            return runner(cmd, **kwargs)
 
         with patch.dict(scope, runner=stalled, RENDER_WATCHDOG=0.6):
             # A hung start page is a VM failure. Crawl retries it, then fails the command.

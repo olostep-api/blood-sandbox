@@ -161,7 +161,8 @@ JSON
 
 It prints each step, then the final page as an outline and any console errors. The exit code is 1 if a step fails, and stderr has the reason and the app's output. With `--json`, read `steps`, `page`, `url`, `title` and `consoleErrors`.
 
-- The first step must open `http://127.0.0.1:PORT/`, and the app must listen on that port within 6 seconds. Later `open` steps can use a path.
+- The first step must open `http://127.0.0.1:PORT/` or `http://localhost:PORT/`. Later `open` steps can use a path.
+- The app must listen on that port within 6 seconds. Use port 1024 or higher, because the app does not run as root.
 - After a click, use `expect` to wait up to 3 seconds for the next page. `text` reads what is there now.
 - The app stops when the command returns. Files stay in the session, but in-memory state does not.
 - All steps share one command, so the limit is about 14 seconds and 64 steps. Pages over 200 KB as an outline are left out; read parts with `text`.
@@ -171,7 +172,7 @@ See `blood-sandbox help drive` for every action.
 
 ## For agents
 
-Use `blood-sandbox --json help` to discover operations, limits and examples. If your agent can keep a subprocess open, use the [JSON Lines loop](../README.md#for-agents). It can read and write guest files, execute commands, run source and render a workspace page. It cannot choose a host path, fetch a URL or access a different VM.
+Use `blood-sandbox --json help` to discover operations, limits and examples. If your agent can keep a subprocess open, use the [JSON Lines loop](../README.md#for-agents). It can read and write guest files, execute commands, run source and render a workspace page. It can also [test a web app](#test-a-web-app) that it starts in its own VM. It cannot open a live website, choose a host path or access a different VM.
 
 For tools that launch a separate process per call, use a named VM:
 

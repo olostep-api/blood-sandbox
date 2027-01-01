@@ -85,7 +85,10 @@ def drive_url(url, base):
     except ValueError:
         raise ValueError('invalid url: ' + url)
     if parts.scheme != 'http' or parts.hostname not in ('127.0.0.1', 'localhost') or parts.username is not None:
-        raise ValueError('open accepts http://127.0.0.1:PORT/ only: the VM has no internet access')
+        raise ValueError('open accepts http://127.0.0.1:PORT/ or http://localhost:PORT/ only: '
+                         'the VM has no internet access')
+    if port < 1024:
+        raise ValueError('open needs a port from 1024 up: the app does not run as root')
     return url, port
 
 

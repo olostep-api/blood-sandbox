@@ -22,7 +22,7 @@ These requests cover every operation except `drive`, which [starts a web app and
 {"op":"drive","start":"python3 app.py","steps":[{"action":"open","url":"http://127.0.0.1:8000/"},{"action":"click","target":"button"},{"action":"expect","target":"#status","text":"Saved"}]}
 ```
 
-See `agent.examples` in discovery. `browser` also supports `screenshot` and returns `stdoutBase64` for PNGs. The caller selects packs and TTL at startup. Requests cannot select a different VM, host file, URL or host output path. Use `--json browser` separately for a caller-approved URL or artifact destination. Processes start fresh inside the same workspace; variables do not persist across calls.
+See `agent.examples` in discovery. `browser` also supports `screenshot` and returns `stdoutBase64` for PNGs. The caller selects packs and TTL at startup. Requests cannot select a different VM, host file, live URL or host output path. `drive` opens only `http://127.0.0.1` or `http://localhost` inside the VM. Use `--json browser` separately for a caller-approved URL or artifact destination. Processes start fresh inside the same workspace; variables do not persist across calls.
 
 Send at most 128 KiB per line including newline. Use the result's `exitCode` for each operation, not the loop's exit status. Invalid input or a compile failure can be corrected in the next request. An oversized line, setup failure (125), timeout or truncated output ends the loop. If startup fails, the first and only result describes the failure. The CLI runs the loop locally; it does not listen on a port.
 
@@ -68,7 +68,7 @@ Create with `--browser` to render a guest file using `browser screenshot --sessi
 
 For a [live snapshot](../README.md#one-live-page-two-outputs), have the trusted caller set allowed hosts and output paths, not the model. `--allow-host` is repeatable and applies to the initial request, assets and all redirects. By default only the final page host can supply assets. Use `--html-only` to skip those requests. `--screenshot` with `markdown` captures the same page in one VM, for both URLs and stdin. The two outputs are independent files if you also specify `-o`; choose new paths.
 
-Check `blood-sandbox --json help` for [wildcard and all-host options](cli.md#blood-browser). A wildcard excludes the apex. `--allow-all-hosts` permits third-party requests from the host; do not enable it automatically to retry a blocked fetch. Neither option adds URL access to the persistent agent.
+Check `blood-sandbox --json help` for [wildcard and all-host options](cli.md#blood-browser). A wildcard excludes the apex. `--allow-all-hosts` permits third-party requests from the host; do not enable it automatically to retry a blocked fetch. Neither option lets the persistent agent open live URLs.
 
 For a [crawl](cli.md#web-helpers), read one JSON line per page and check for `error` records. From v0.1.10, plain stdout streams in discovery order; check the final exit code even after receiving lines. `--json crawl` returns a single envelope after completion. For large jobs on v0.1.11 or later, use `--json crawl URL --limit 1000 --max-depth 3 -o pages.jsonl`. Inspect `failed` even if `ok` is true. Only use caller-approved output paths and private checkpoint directories.
 

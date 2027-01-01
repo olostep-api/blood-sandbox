@@ -136,6 +136,11 @@ def install(fs, arch, selected):
         pack = {'python3': 'python', 'bash': 'bash'}.get(cmd, 'blood')
         if pack in selected:
             fs.add('bin/' + cmd, target.encode(), 0o120777)
+    if 'base' in selected:
+        # Without this, a server told to listen on "localhost" cannot start.
+        if 'etc' not in fs.names:
+            fs.add('etc', mode=0o40755)
+        fs.add('etc/hosts', b'127.0.0.1 localhost\n', 0o100644)
 
 
 if __name__ == '__main__':

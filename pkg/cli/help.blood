@@ -112,8 +112,9 @@ Start a web app inside a session, use it like a person would, and print
 what the page shows. The app stops when the command returns. Files in the
 session stay. Exits 1 at the first step that fails, with the app's output.
 
-STEPS is a JSON list. The first step opens http://127.0.0.1:PORT/. The app
-must listen on that port. Later open steps can use a path such as /login.
+STEPS is a JSON list. The first step opens http://127.0.0.1:PORT/ or
+http://localhost:PORT/. The app must listen on that port, 1024 or higher.
+Later open steps can use a path such as /login.
   open url           click target       fill target value   type target text
   select target value                   press key [target]  hover target
   expect target text wait target|ms     back, forward, reload
