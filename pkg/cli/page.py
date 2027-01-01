@@ -13,6 +13,27 @@ from concurrent.futures import ThreadPoolExecutor
 RENDER_WATCHDOG = 20
 
 
+# A 1x1 transparent PNG. Text output keeps image links but not their pixels.
+# An answer, unlike a failure, does not trigger the page's onerror fallback.
+BLANK_IMAGE = base64.b64decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4'
+    '2mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==')
+
+
+# Without image downloads the load event can come before scripts finish building
+# the page. Wait until the DOM stays unchanged for a moment, within a limit.
+SETTLE_QUIET = 0.25
+SETTLE_LIMIT = 2
+PAGE_SETTLE = """new Promise(done => {
+  let quiet;
+  const end = () => { watch.disconnect(); done(true); };
+  const watch = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(end, QUIET); });
+  watch.observe(document, {subtree: true, childList: true, characterData: true, attributes: true});
+  quiet = setTimeout(end, QUIET);
+  setTimeout(end, LIMIT);
+})"""
+
+
 class BrowserLimit(Exception):
     pass
 
@@ -109,7 +130,7 @@ class Browser:
         # Overlap host HTTPS with boot / tab preparation. No guest sockets.
         document = self.pool.submit(_fetch, url, limit, self.allowed, 'html', context=self.context,
                                     deadline=self.deadline, check_page=check_page)
-        page = Page(self)
+        page = Page(self, pixels=opt.action == 'screenshot' or bool(opt.screenshot))
         try:
             page.prepare(opt)
             try:
@@ -140,8 +161,9 @@ class Browser:
 
 
 class Page:
-    def __init__(self, browser):
+    def __init__(self, browser, pixels):
         self.browser = browser
+        self.pixels = pixels
         self.broker = None
         self.stats = dict(loaded=0, blocked=0, skipped=0)
         self.inbox = queue.Queue()
@@ -149,6 +171,8 @@ class Page:
         self.navigating = False
         self.redirects = {}
         self.loaded = False
+        self.blanked = False
+        self.pending = 0
         self.document = None
 
     def send(self, method, **params):
@@ -177,6 +201,11 @@ class Page:
             return
         if self.loaded:
             return self.deny(key)
+        if not self.pixels and event['resourceType'] == 'Image':
+            self.blanked = True
+            return self.fulfill(key, BLANK_IMAGE, 'image/png')
+        if not self.pixels and event['resourceType'] == 'Font':
+            return self.deny(key)
         asset = self.broker.admit(event, self.stats)
         if not asset:
             return self.deny(key)
@@ -184,10 +213,12 @@ class Page:
             self.fulfill(key, *self.redirects.pop(asset))
             self.stats['loaded'] += 1
             return
+        self.pending += 1
         job = self.browser.pool.submit(self.broker.get, *asset)
         job.add_done_callback(lambda done: self.inbox.put((key, asset, done)))
 
     def respond(self, key, asset, job):
+        self.pending -= 1
         if self.loaded:
             return
         try:
@@ -224,7 +255,8 @@ class Page:
             if msg.get('method') == 'Fetch.requestPaused':
                 self.request(msg['params'])
             elif msg.get('method') == 'Page.loadEventFired' and self.navigating and self.document is None:
-                self.loaded = True
+                # Keep serving styles and scripts while a page settles.
+                self.loaded = not self.blanked or self.browser.no_js
                 if wait_for is None:
                     return
 
@@ -252,6 +284,16 @@ class Page:
                            contextId=world['executionContextId'])
         return result['result']['value']
 
+    def settle(self, world):
+        end = min(time.monotonic() + SETTLE_LIMIT, self.browser.deadline)
+        while (left := end - time.monotonic()) > 0:
+            script = PAGE_SETTLE.replace('QUIET', str(int(SETTLE_QUIET * 1000))).replace('LIMIT', str(int(left * 1000)))
+            self.call('Runtime.evaluate', expression=script, awaitPromise=True, returnByValue=True,
+                      contextId=world['executionContextId'])
+            if not self.pending:
+                break
+        self.loaded = True
+
     def capture(self, document, url, opt, result, links):
         self.navigating = True
         self.document = document
@@ -260,11 +302,13 @@ class Page:
         text = png = b''
         if opt.action != 'screenshot':
             world = self.call('Page.createIsolatedWorld', frameId=self.frame, worldName='sandbox')
+            if not self.loaded:
+                self.settle(world)
             if opt.action == 'map' or links:
                 result['links'] = page_links(url, self.evaluate(world, PAGE_LINKS))
             if opt.action != 'map':
                 text = self.evaluate(world, PAGE_MARKDOWN).encode('utf-8')
-        if opt.action == 'screenshot' or opt.screenshot:
+        if self.pixels:
             png = base64.b64decode(self.call('Page.captureScreenshot', format='png')['data'], validate=True)
         return text, png
 

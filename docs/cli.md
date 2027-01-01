@@ -178,9 +178,9 @@ blood-sandbox browser screenshot olostep.com -o homepage.png
 # Saved homepage.png
 ~~~
 
-Blood Browser loads the page inside a VM and asks the host for CSS, scripts, images and fonts on demand. This includes resources added by scripts during page load. By default, the page may redirect to another public HTTPS host, but assets must come from the final page host. Use `--html-only` to skip asset downloads. This does not disable inline scripts.
+Blood Browser loads the page inside a VM and asks the host for CSS, scripts, images and fonts on demand. This includes resources added by scripts during page load. Images and fonts are downloaded only for a screenshot. Markdown and links don't need them: image links stay in the Markdown, but a script that measures an image sees 1×1 pixels. After such a page loads, the CLI waits until it stops changing for 250 ms, up to 2 seconds. By default, the page may redirect to another public HTTPS host, but assets must come from the final page host. Use `--html-only` to skip asset downloads. This does not disable inline scripts.
 
-Repeat `--allow-host` to restrict the page, redirects and assets to a list of hosts, including CDNs. In the [live page example](../README.md#one-live-page-two-outputs), `olostep.com` redirects to `www.olostep.com`. Remove the second `--allow-host` and the command stops with `snapshot host not on allowlist`. Host rules apply before DNS on every request. A blocked asset is omitted; a blocked page fails the command.
+Repeat `--allow-host` to restrict the page, redirects and assets to a list of hosts, including CDNs. In the [live page example](../README.md#one-live-page-two-outputs), `olostep.com` redirects to `www.olostep.com`. Remove the second `--allow-host` and the command stops with `snapshot host not on allowlist`. Host rules apply before DNS on every request. A blocked asset is omitted; a blocked page fails the command. If the site refuses the page, the error gives its HTTP status, such as `the site returned HTTP 403`.
 
 The v0.1.8 installer adds two options:
 
@@ -195,7 +195,7 @@ blood-sandbox browser screenshot olostep.com --allow-all-hosts -o full.png
 
 `*.olostep.com` alone excludes `olostep.com`. Don't mix `--allow-all-hosts` with `--allow-host`. All modes keep private addresses blocked, enforce the same download limits and leave the VM offline.
 
-Add `--screenshot page.png` to `markdown` for both outputs from a single page load. For live pages, the CLI reads Markdown from the rendered DOM in an isolated JavaScript context at the load event, then captures the same tab. Timers may still run between captures. Formatting can differ from [Blood Browser](https://github.com/context-dot-dev/blood-browser)'s native Markdown exporter, which handles stdin, workspace files and `--html-only`.
+Add `--screenshot page.png` to `markdown` for both outputs from a single page load. For live pages, the CLI reads Markdown from the rendered DOM in an isolated JavaScript context after the page loads, then captures the same tab. Timers may still run between captures. Formatting can differ from [Blood Browser](https://github.com/context-dot-dev/blood-browser)'s native Markdown exporter, which handles stdin, workspace files and `--html-only`.
 
 The host permits up to 160 asset requests (4 MiB each, 20 MiB combined, 12 seconds including the document). Failed or over-budget assets are skipped. No direct guest networking, fetch/XHR or additional document loads. Each output is limited to 1 MiB. See [network and content limits](../SECURITY.md#host-side-html-imports).
 
@@ -209,7 +209,7 @@ blood-sandbox map https://docs.olostep.com --limit 5
 blood-sandbox crawl https://docs.olostep.com --limit 3 --max-depth 1 -o docs.jsonl
 ~~~
 
-**From v0.1.10:** `browser`, `scrape`, `map` and `crawl` always use Blood Browser. JavaScript runs by default. Add `--no-js` to disable page scripts while still loading eligible styles, images and fonts. Script-generated content and links can disappear. Only explicit screenshot requests capture a PNG.
+**From v0.1.10:** `browser`, `scrape`, `map` and `crawl` always use Blood Browser. JavaScript runs by default. Add `--no-js` to disable page scripts while still loading eligible styles, plus images and fonts for a screenshot. Script-generated content and links can disappear. Only explicit screenshot requests capture a PNG.
 
 - `scrape` is shorthand for `browser markdown URL`, including `--html-only` and optional PNG capture.
 - `map` lists distinct same-host HTTPS links in document order. It sees anchors added by JavaScript before load. It does not read a sitemap.

@@ -1,4 +1,5 @@
 """Exercise the embedded importer and real HTTP parser with no network access."""
+import gzip
 import io
 import json
 import os
@@ -62,8 +63,8 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
         self.assertEqual(self.wrap.call_args.kwargs, {'server_hostname': 'example.com'})
         self.tls.sendall.assert_called_once_with(
-            b'GET /path?q=1 HTTP/1.1\r\nHost: example.com\r\nAccept: text/html\r\n'
-            b'Accept-Encoding: identity\r\nConnection: close\r\n\r\n')
+            b'GET /path?q=1 HTTP/1.1\r\nHost: example.com\r\nUser-Agent: BloodSandbox/1.0\r\n'
+            b'Accept: text/html\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n')
 
     def test_crawl_rechecks_redirects_before_dns_even_with_all_hosts(self):
         allowed = snapshot_hosts(None, True)
@@ -298,6 +299,48 @@ class SnapshotTest(unittest.TestCase):
             with self.subTest(response=response), self.assertRaises(ValueError):
                 fetch_html('example.com', 3)
 
+    def test_gzip_body_obeys_the_plain_size_limit(self):
+        def packed(body, extra=b''):
+            data = gzip.compress(body) + extra
+            return HTML + b'Content-Encoding: gzip\r\nContent-Length: %d\r\n\r\n' % len(data) + data
+
+        self.reply(packed(b'test' * 50))
+        self.assertEqual(fetch_html('example.com', 200), b'test' * 50)
+        bomb = packed(bytes(1 << 20))
+        self.assertLess(len(bomb), 2048)
+        for response, error in ((packed(b'test' * 50 + b'!'), '--max-html-mib'), (bomb, '--max-html-mib'),
+                                (packed(b''), 'empty'), (packed(b'test', b'more'), 'invalid compressed'),
+                                (packed(b'test', gzip.compress(b'more')), 'invalid compressed'),
+                                (HTML + b'Content-Encoding: gzip\r\n\r\n' + gzip.compress(b'test')[:-3],
+                                 'invalid compressed'),
+                                (HTML + b'Content-Encoding: gzip\r\n\r\nplain', 'invalid compressed'),
+                                (HTML + b'Content-Encoding: br\r\n\r\nplain', 'unsupported response'),
+                                (HTML + b'Content-Encoding: gzip, gzip\r\n\r\nplain', 'unsupported response')):
+            self.reply(response)
+            with self.subTest(response=response[:120]), self.assertRaisesRegex(ValueError, error):
+                fetch_html('example.com', 200)
+
+    def test_gzip_assets_charge_their_plain_size(self):
+        body = b'a{}' * 1000
+        data = gzip.compress(body)
+        broker = assets['AssetBroker']({'example.com'}, None, float('inf'))
+        response = (HTML.replace(b'text/html', b'text/css') +
+                    b'Content-Encoding: gzip\r\nContent-Length: %d\r\n\r\n' % len(data) + data)
+        self.reply(response, response)
+        self.assertEqual(broker.get('https://example.com/a.css', 'css')[0], body)
+        headers = len(response) - len(data)
+        self.assertEqual(assets['ASSET_BUDGET'] - broker.remaining, len(body) + headers)
+        broker.remaining = len(body)
+        with self.assertRaisesRegex(ValueError, 'budget'):
+            broker.get('https://example.com/b.css', 'css')
+
+    def test_refused_page_reports_its_status(self):
+        for status in (b'403', b'404', b'429', b'503'):
+            self.reply(HTML.replace(b'200 OK', status + b' secret reason') + b'\r\nprivate body')
+            with self.subTest(status=status), self.assertRaises(ValueError) as error:
+                fetch_html('example.com/?private', 99)
+            self.assertEqual(str(error.exception), 'the site returned HTTP ' + status.decode())
+
     def test_errors_hide_private_data(self):
         self.wrap.side_effect = ssl.SSLError('sensitive')
         with self.assertRaises(ValueError) as error:
@@ -377,6 +420,78 @@ class AssetTest(unittest.TestCase):
         with patch('socket.getaddrinfo') as dns, self.assertRaisesRegex(ValueError, 'timed out'):
             self.broker.get(*self.admit())
         dns.assert_not_called()
+
+
+class PixelTest(unittest.TestCase):
+    """Text output answers image requests locally. Screenshots download them."""
+
+    def request(self, resource, *, pixels, url='https://www.example.com/file'):
+        from types import SimpleNamespace
+        ns = {'__name__': 'blood_adapter'}
+        for name in ('snapshot', 'assets', 'markdown', 'page'):
+            exec(compile((cli / f'{name}.py').read_text(), name, 'exec'), ns)
+        sent, jobs = [], []
+        pool = SimpleNamespace(submit=lambda *job: jobs.append(job[1:]) or SimpleNamespace(
+            add_done_callback=lambda done: None))
+        browser = SimpleNamespace(pool=pool, send=lambda session, method, **params: sent.append((method, params)))
+        page = ns['Page'](browser, pixels=pixels)
+        page.broker = ns['AssetBroker']({'www.example.com'}, None, float('inf'))
+        page.navigating = True
+        page.request(dict(requestId='1', resourceType=resource, request=dict(url=url, method='GET')))
+        return sent, jobs, page
+
+    def test_text_output_does_not_download_images_or_fonts(self):
+        for url in ('https://www.example.com/a.png', 'https://other.org/a.png'):
+            sent, jobs, page = self.request('Image', pixels=False, url=url)
+            self.assertEqual([(m, p['responseCode']) for m, p in sent], [('Fetch.fulfillRequest', 200)])
+            self.assertEqual(page.stats, dict(loaded=0, blocked=0, skipped=0))
+            self.assertEqual((jobs, page.broker.requests), ([], 0))
+        sent, jobs, page = self.request('Font', pixels=False)
+        self.assertEqual([m for m, _ in sent], ['Fetch.failRequest'])
+        self.assertEqual((jobs, page.broker.requests), ([], 0))
+
+    def test_only_pages_with_blank_images_wait_to_settle(self):
+        event = dict(method='Page.loadEventFired')
+        for resource, pixels, loaded in (('Image', False, False), ('Script', False, True), ('Image', True, True)):
+            _, _, page = self.request(resource, pixels=pixels)
+            page.browser.no_js = False
+            page.inbox.put(event)
+            page.pump()
+            self.assertEqual(page.loaded, loaded, (resource, pixels))
+        _, _, page = self.request('Image', pixels=False)
+        page.browser.no_js = True
+        page.inbox.put(event)
+        page.pump()
+        self.assertTrue(page.loaded, 'nothing to wait for without scripts')
+
+    def test_settling_waits_for_pending_scripts_within_a_limit(self):
+        _, _, page = self.request('Script', pixels=False)
+        page.browser.deadline = float('inf')
+        calls = []
+
+        def call(method, **params):
+            calls.append(params['expression'])
+            if len(calls) == 2:
+                page.pending = 0
+
+        page.call = call
+        self.assertEqual(page.pending, 1)
+        page.settle(dict(executionContextId=1))
+        self.assertEqual((len(calls), page.loaded), (2, True))
+        self.assertNotIn('LIMIT', calls[0])
+        page.pending, page.loaded, page.browser.deadline = 1, False, 0
+        page.settle(dict(executionContextId=1))
+        self.assertEqual((len(calls), page.loaded), (2, True), 'no time left')
+
+    def test_screenshots_download_images_and_fonts(self):
+        for resource, kind in (('Image', 'image'), ('Font', 'font')):
+            sent, jobs, _ = self.request(resource, pixels=True)
+            self.assertEqual((sent, jobs), ([], [('https://www.example.com/file', kind)]))
+
+    def test_text_output_still_loads_styles_and_scripts(self):
+        for resource, kind in (('Stylesheet', 'css'), ('Script', 'js')):
+            sent, jobs, _ = self.request(resource, pixels=False)
+            self.assertEqual((sent, jobs), ([], [('https://www.example.com/file', kind)]))
 
 
 class CrawlOrderTest(unittest.TestCase):

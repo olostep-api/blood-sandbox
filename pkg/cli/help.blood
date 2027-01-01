@@ -88,6 +88,7 @@ final page host. For URLs, choose a policy for page, redirects and assets:
   --allow-all-hosts             Any public HTTPS host, including CDNs
 Do not mix --allow-all-hosts with --allow-host. Private IPs stay blocked.
 Use --no-js to disable page scripts. --html-only skips asset downloads.
+Images and fonts are downloaded only for a screenshot.
 Limits: 160 requests, 4 MiB each, 20 MiB
 combined, 12 seconds including the document. With markdown from a URL
 or stdin, add --screenshot PNG for both outputs from one page in one VM.
