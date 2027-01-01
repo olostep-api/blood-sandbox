@@ -87,17 +87,31 @@ def _snapshot_address(host, remaining):
     return str(addresses[0])
 
 
-def _snapshot_body(response, limit, kind):
+def _gunzip(data, limit):
+    """Inflate one gzip member, never past the limit for the plain body."""
+    import zlib
+    stream = zlib.decompressobj(31)
+    try:
+        body = stream.decompress(data, limit + 1)
+    except zlib.error:
+        raise _SnapshotError('invalid compressed response') from None
+    if len(body) <= limit and (not stream.eof or stream.unused_data):
+        raise _SnapshotError('invalid compressed response')
+    return body
+
+
+def _snapshot_body(response, limit, kind, consume=None):
     headers = response.headers
     if kind == 'robots' and response.status in (404, 410):
         return b''
     if response.status != 200:
-        raise _SnapshotError('snapshot request failed')
+        raise _SnapshotError(f'the site returned HTTP {response.status}')
     if (len(headers.get_all('Content-Type', [])) != 1
             or headers.get_content_type() not in MEDIA_TYPES[kind]):
         raise _SnapshotError('expected an HTML document' if kind == 'html' else 'unexpected asset type')
-    if response.getheader('Content-Encoding', 'identity').lower() != 'identity':
-        raise _SnapshotError('compressed snapshot response is not supported')
+    encoding = response.getheader('Content-Encoding', 'identity').lower()
+    if encoding not in ('identity', 'gzip'):
+        raise _SnapshotError('unsupported response compression')
     length = response.getheader('Content-Length')
     transfer = response.getheader('Transfer-Encoding')
     if (headers.defects or (transfer is not None and
@@ -113,6 +127,16 @@ def _snapshot_body(response, limit, kind):
         raise _SnapshotError(too_large)
     if (not data and kind != 'robots') or (length is not None and len(data) != int(length)):
         raise _SnapshotError('empty or incomplete response')
+    if encoding == 'gzip' and data:
+        size = len(data)
+        data = _gunzip(data, limit)
+        if len(data) > limit:
+            raise _SnapshotError(too_large)
+        if not data and kind != 'robots':
+            raise _SnapshotError('empty or incomplete response')
+        # The VM receives the plain body. Charge its size, not the wire size.
+        if consume and len(data) > size:
+            consume(len(data) - size)
     return data
 
 
@@ -263,7 +287,6 @@ def _fetch(url, limit, allowed_hosts, kind, *, deadline=None, consume=None, cont
             context = SnapshotPool(keep=False)
         connection = 'keep-alive' if context.keep else 'close'
         accept = 'text/html' if kind == 'html' else '*/*'
-        agent = 'User-Agent: BloodSandbox/1.0\r\n' if check_page or kind == 'robots' else ''
         for hop in range(4):
             host = parts.hostname
             if allowed_hosts is not None and host not in allowed_hosts:
@@ -279,12 +302,12 @@ def _fetch(url, limit, allowed_hosts, kind, *, deadline=None, consume=None, cont
             with stack:
                 tls.settimeout(remaining())
                 tls.sendall((f'GET {target} HTTP/1.1\r\nHost: {host}\r\n'
-                             f'{agent}Accept: {accept}\r\nAccept-Encoding: identity\r\n'
+                             f'User-Agent: BloodSandbox/1.0\r\nAccept: {accept}\r\nAccept-Encoding: gzip\r\n'
                              f'Connection: {connection}\r\n\r\n').encode('ascii'))
                 with http.client.HTTPResponse(Stream()) as response:
                     response.begin()
                     if response.status not in (301, 302, 303, 307, 308):
-                        data = _snapshot_body(response, limit, kind)
+                        data = _snapshot_body(response, limit, kind, consume)
                         remaining()
                         if response.status == 200:
                             context.recycle(stack, key, tls, response)

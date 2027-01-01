@@ -7,6 +7,7 @@ import tempfile
 import struct
 import subprocess
 import threading
+import time
 import zlib
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -121,12 +122,30 @@ def asset_render():
               });
             </script>'''
         text, stats = render_page('markdown')
+        # Text output keeps the image links without downloading the images.
+        assert sorted(requests) == ['index.html', 'main.css', 'styles/nested.css'], requests
+        assert stats['loaded'] == 2 and stats['blocked'] >= 1, stats
+        assert b'https://example.com/dynamic.svg' in text and b'https://other.org/blocked.svg' in text, text
+        render_page('screenshot')
         assert sorted(requests) == ['dynamic.svg', 'index.html', 'main.css', 'styles/nested.css'], requests
-        assert stats['loaded'] == 3 and stats['blocked'] >= 2, stats
         for fragment in (b'# rgb(255, 0, 0)', b'[Docs](https://example.com/help)', b'- One\n- Two',
                          b'```\nhello()\n```', b'| name |\n| --- |\n| test |'):
             assert fragment in text, text
         assert b'hidden words' not in text
+        # Images no longer hold back the load event, so late scripts need a moment.
+        page = files['index.html']
+        files['index.html'] = b'''<h1>Cards</h1><img src="/dynamic.svg"><div id="card">Guide</div><script>
+            addEventListener('load', () => setTimeout(() => {
+              let s = document.createElement('script'); s.src = '/late.js'; document.head.append(s);
+            }, 100));</script>'''
+        files['late.js'] = b'''let card = document.querySelector('#card');
+            card.innerHTML = '<a href="/guide">Guide</a>';'''
+        assert b'[Guide](https://example.com/guide)' in render_page('markdown')[0]
+        files['late.js'] = b"setInterval(() => card.textContent += '.', 20)"
+        begin = time.monotonic()
+        assert b'Guide.' in render_page('markdown')[0]
+        assert time.monotonic() - begin < 6, 'a page that never settles must not hold the job'
+        files['index.html'] = page
         _, stats = render_page('markdown', '--html-only')
         assert requests == ['index.html'] and stats == dict(loaded=0, blocked=0, skipped=0)
         files['robots.txt'] = b'User-agent: *\nDisallow: /private\n'
