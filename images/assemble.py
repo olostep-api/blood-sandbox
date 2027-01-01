@@ -88,7 +88,7 @@ def boot(output, arch, comparator=False):
     fs.add('lib', b'usr/lib', 0o120777)
     if not comparator:
         fs.add('tools', mode=0o40755)
-        for device in 'abcdef':
+        for device in 'abcdefg':
             fs.add('layer-' + device, mode=0o40755)
         for name in ('usr', 'etc', 'opt', 'offline.html'):
             fs.add(name, ('tools/' + name).encode(), 0o120777)
@@ -108,7 +108,7 @@ def boot(output, arch, comparator=False):
     fs.add('init', Path('images/init').read_bytes())
     fs.add('bin/agent', (output / 'agent').read_bytes())
     if comparator:
-        languages.install(fs, arch, languages.PACKS)
+        languages.install(fs, arch, languages.selection('all'))
     fs.add('TRAILER!!!', mode=0)
     # Keep the gzip interface, but avoid DEFLATE work on each Firecracker boot.
     # Transport compression happens once in packaging/release.py.

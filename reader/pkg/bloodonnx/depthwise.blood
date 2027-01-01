@@ -1,0 +1,64 @@
+/// Depthwise convolutions: every channel has its own small filter.
+namespace bloodonnx
+
+/// One output row at `at..at + 32`. Four vectors side by side, because each multiply-add has to
+/// wait for the one before it in its own vector.
+@inline
+fn filter_32(xs: [f32], pw: u64, ws: [f32], kh: u64, kw: u64, at: u64, first: f32, mut out: [f32]) {
+    let a = std.simd.f32x8.splat(first)
+    let b = a
+    let c = a
+    let d = a
+    for y in 0..kh {
+        let row = xs[(y * pw + at)..(y * pw + at + kw + 31)]
+        let w = ws[(y * kw)..(y * kw + kw)]
+        for k in 0..kw {
+            let m = std.simd.f32x8.splat(w[k])
+            a = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, k), m, a)
+            b = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, k + 8), m, b)
+            c = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, k + 16), m, c)
+            d = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, k + 24), m, d)
+        }
+    }
+    std.simd.f32x8.store_slice(a, mut out, at)
+    std.simd.f32x8.store_slice(b, mut out, at + 8)
+    std.simd.f32x8.store_slice(c, mut out, at + 16)
+    std.simd.f32x8.store_slice(d, mut out, at + 24)
+}
+
+@inline
+fn filter_8(xs: [f32], pw: u64, ws: [f32], kh: u64, kw: u64, at: u64, first: f32, mut out: [f32]) {
+    let a = std.simd.f32x8.splat(first)
+    for y in 0..kh {
+        for k in 0..kw { a = std.simd.f32x8.fma(std.simd.f32x8.load_slice(xs, y * pw + at + k), std.simd.f32x8.splat(ws[y * kw + k]), a) }
+    }
+    std.simd.f32x8.store_slice(a, mut out, at)
+}
+
+/// For filters that move one column at a time, without gaps, on rows at least eight wide.
+fn conv_depthwise_rows(xv: [f32], wv: [f32], bias: [f32], mut yv: [f32], n: u64, c: u64, h: u64, wd: u64, kh: u64, kw: u64, oh: u64, ow: u64, spec: ConvSpec) {
+    // The channel with its margin of zeros, so that the edges need no code of their own.
+    let left = spec.pl.to_u64()
+    let above = spec.pt.to_u64()
+    let pw = ow + kw - 1
+    let ph = (oh - 1) * spec.sh + kh
+    let plane: Vec<f32> = Vec.filled(pw * std.num.max(ph, above + h), 0.0f32)
+    for ch in 0..(n * c) {
+        let x = xv[(ch * h * wd)..((ch + 1) * h * wd)]
+        let p = plane.view_of_mut()
+        for y in 0..h {
+            let _ = std.slice.copy_from(mut p[((above + y) * pw + left)..((above + y) * pw + left + wd)], x[(y * wd)..(y * wd + wd)])
+        }
+        let ws = wv[(ch % c * kh * kw)..((ch % c + 1) * kh * kw)]
+        let first = if bias.len() == 0 { 0.0f32 } else { bias[ch % c] }
+        for y in 0..oh {
+            let xs = plane[(y * spec.sh * pw)..((y * spec.sh + kh) * pw)]
+            let row = (ch * oh + y) * ow
+            let at: u64 = 0
+            while at + 32 <= ow { filter_32(xs, pw, ws, kh, kw, at, first, mut yv[row..(row + ow)]); at += 32 }
+            while at + 8 <= ow { filter_8(xs, pw, ws, kh, kw, at, first, mut yv[row..(row + ow)]); at += 8 }
+            // The last few columns, together with some that are already done.
+            if at < ow { filter_8(xs, pw, ws, kh, kw, ow - 8, first, mut yv[row..(row + ow)]) }
+        }
+    }
+}

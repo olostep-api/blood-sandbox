@@ -23,6 +23,7 @@ COMMANDS = {
     'scrape': 'URL [--no-js] [-o PAGE.md] [--screenshot PAGE.png] [--html-only] [--allow-host HOST ... | --allow-all-hosts]',
     'map': 'URL [--no-js] [--limit N] [--max-depth N] [--concurrency N] [--delay-ms N] [--timeout SEC] [--max-download-mib N] [-o links.txt] [--allow-host HOST ... | --allow-all-hosts]',
     'crawl': 'URL [--no-js] [--limit N] [--max-depth N] [--concurrency N] [--delay-ms N] [--timeout SEC] [--max-download-mib N] [--resume DIR] [-o pages.jsonl] [--allow-host HOST ... | --allow-all-hosts]',
+    'pdf': 'FILE|URL|- [--pages 1-3,7] [--text] [--no-ocr] [--timeout SEC] [-o PAGE.md] [--allow-host HOST ... | --allow-all-hosts]',
     'browser': ("screenshot|markdown (URL [--allow-host HOST_OR_*.DOMAIN ... | --allow-all-hosts] "
                 '[--html-only] | - | --session ID --file NAME) '
                 '[--no-js] [-o PATH] [--viewport WxH] [--max-html-mib N] [--screenshot PNG (markdown URL or stdin only)]'),
@@ -224,7 +225,7 @@ def dispatch(args, result, stream=None):
                                                 [dict(op=key, **value) for key, value in OPERATIONS.items()]},
                       languages=['blood', 'python', 'javascript', 'typescript', 'bash'],
                       limits={'sourceBytes': 16383, 'writeBytes': 16128, 'htmlBytes': HTML_LIMIT,
-                              'maxHtmlBytes': HTML_MAX, 'assetBytes': ASSET_LIMIT,
+                              'maxHtmlBytes': HTML_MAX, 'pdfBytes': PDF_LIMIT, 'assetBytes': ASSET_LIMIT,
                               'assetBudgetBytes': ASSET_BUDGET, 'assetCount': ASSET_COUNT,
                               'outputBytes': 1048576, 'commandSeconds': 15,
                               'crawlPages': 1000, 'crawlConcurrency': 8, 'mapLinks': 1000},
@@ -235,6 +236,8 @@ def dispatch(args, result, stream=None):
         raise ValueError('expected one operation from blood-sandbox --json help')
     if verb in ('browser', 'scrape', 'map', 'crawl') and args[1:] not in (['--help'], ['-h']):
         return browser(args[1:], result, verb, stream)
+    if verb == 'pdf' and args[1:] not in (['--help'], ['-h']):
+        return read_pdf(args[1:], result)
     code, phase, out, err = invoke(args)
     if not code and phase == 'control':
         if verb == 'ls':

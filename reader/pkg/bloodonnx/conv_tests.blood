@@ -1,0 +1,74 @@
+/// The fast convolutions against the definition, over many small shapes.
+namespace bloodonnx
+
+/// The sum for each output place, exactly as the definition says.
+fn plain_conv(x: Tensor, w: Tensor, bias: Tensor, s: ConvSpec, oh: u64, ow: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let cin_g = w.shape[1]
+    let kh = w.shape[2]
+    let kw = w.shape[3]
+    let cout = w.shape[0]
+    for n in 0..x.shape[0] {
+        for oc in 0..cout {
+            let g = oc / (cout / s.group)
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let sum: f32 = if bias.f.len() == 0 { 0.0f32 } else { bias.f[oc] }
+                    for c in 0..cin_g {
+                        for ky in 0..kh {
+                            for kx in 0..kw {
+                                let y = (oy * s.sh + ky * s.dh).to_i64() - s.pt
+                                let at = (ox * s.sw + kx * s.dw).to_i64() - s.pl
+                                if y < 0 || at < 0 || y >= x.shape[2].to_i64() || at >= x.shape[3].to_i64() { continue }
+                                let from = ((n * x.shape[1] + g * cin_g + c) * x.shape[2] + y.to_u64()) * x.shape[3] + at.to_u64()
+                                sum += x.f[from] * w.f[((oc * cin_g + c) * kh + ky) * kw + kx]
+                            }
+                        }
+                    }
+                    out.push(sum)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Small whole numbers, so that every order of adding gives exactly the same sum.
+fn whole_numbers(move shape: Vec<u64>, mut seed: u64) -> Tensor {
+    let t = zeros_f32(move shape)
+    for i in 0..t.f.len() {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        t.f[i] = ((seed / 65536) % 17).to_i64().to_f32() - 8.0f32
+    }
+    t
+}
+
+test "fast convolutions agree with the definition" {
+    let seed: u64 = 1
+    let tried: u64 = 0
+    for depthwise in [false, true] {
+        for wide in [1u64, 5, 8, 15, 16, 17, 33, 47] {
+            for kernel in [(1u64, 1u64), (1, 3), (3, 1), (3, 3), (5, 5)] {
+                for step in [(1u64, 1u64), (2, 1), (1, 2), (2, 2)] {
+                    for pad in [0u64, 1, 2] {
+                        let h: u64 = 6
+                        if wide + 2 * pad < kernel.1 { continue }
+                        let cin: u64 = if depthwise { 5 } else { 3 }
+                        let cout: u64 = if depthwise { 5 } else { 6 }
+                        let x = whole_numbers([2, cin, h, wide], mut seed)
+                        let w = whole_numbers([cout, if depthwise { 1 } else { cin }, kernel.0, kernel.1], mut seed)
+                        let bias = whole_numbers([if pad == 1 { 0 } else { cout }], mut seed)
+                        let p = pad.to_i64()
+                        let s = ConvSpec { sh: step.0, sw: step.1, pt: p, pb: p, pl: p, pr: p, dh: 1, dw: 1, group: if depthwise { cin } else { 1 }, opad_h: 0, opad_w: 0 }
+                        let got = conv_f32(x, w, bias, s) catch { _ => { assert false; return } }
+                        let want = plain_conv(x, w, bias, s, got.shape[2], got.shape[3])
+                        assert got.f.len() == want.len()
+                        for i in 0..want.len() { assert got.f[i] == want[i] }
+                        tried += 1
+                    }
+                }
+            }
+        }
+    }
+    assert tried > 800
+}

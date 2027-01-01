@@ -1,0 +1,40 @@
+namespace image
+
+@inline
+priv fn be16(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u16_be(data, at).to_u32()
+}
+
+@inline
+priv fn be32(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_be(data, at)
+}
+
+@inline
+priv fn le16(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u16_le(data, at).to_u32()
+}
+
+@inline
+priv fn le24(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u24_le(data, at)
+}
+
+@inline
+priv fn le32(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(data, at)
+}
+
+pub fn new_header(format: Format, w: u32, h: u32, channels: u8, has_alpha: bool, caps: Caps) -> Header fails { Error } {
+    if w == 0 || h == 0 { fail Error.Malformed }
+    if h.to_u64() > caps.max_pixels / w.to_u64() { fail Error.PixelLimit { w, h } }
+    Header { format, w, h, channels, has_alpha }
+}
+
+priv fn require(data: [u8], at: u64, count: u64) fails { Error } {
+    if at > data.len || count > data.len - at { fail Error.Malformed }
+}
+
+priv fn is_jpeg(bytes: [u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8
+}

@@ -17,6 +17,7 @@ Run code
   browser        Render HTML or an HTTPS snapshot to PNG or Markdown
   scrape         Turn one live page into Markdown
   map            List links on a page or explore a site by depth
+  pdf            Turn a PDF into Markdown, scanned pages included
   crawl          Follow same-host links and return Markdown as JSON Lines
   doctor         Check host and runtime configuration without booting
 
@@ -139,6 +140,28 @@ Each record is limited to 1 MiB. Use -o FILE for large --json crawls:
 the single JSON response has a 1 MiB stdout limit. FILE must be new.
 Requires the browser pack. --allow-host HOST and --allow-all-hosts apply
 to seed redirects and assets, never expanding which links are followed.
+""",
+        "pdf" => """
+Usage: blood-sandbox pdf FILE|URL|- [--pages 1-3,7] [-o PAGE.md]
+
+Turn a PDF into Markdown. Pages that are only pictures are read too
+(English and other Latin letters, no handwriting). The file is opened
+inside the VM, never on the host. No network in the VM.
+
+  --pages SPEC     Only these pages, such as 1-3,7
+  --text           Plain text, one line per printed line
+  --no-ocr         Skip scanned pages
+  --timeout SEC    1-600 seconds (default 120). A scan takes seconds a page
+  --allow-host H   For URLs: exact hostname or '*.example.com' (repeatable)
+  --allow-all-hosts  For URLs: any public HTTPS host on redirects
+
+PDFs up to 32 MiB, output up to 8 MiB. Use - for a PDF on stdin.
+Password-protected files are refused. Requires the pdf pack, which needs
+a source build for now: make build PACKS=blood,pdf
+
+Examples:
+  blood-sandbox pdf report.pdf -o report.md
+  blood-sandbox pdf https://example.com/report.pdf --pages 1-3
 """,
         "agent" => """
 Usage: blood-sandbox agent [--ttl TIME] [OPTIONS]

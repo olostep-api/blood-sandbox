@@ -1,0 +1,20 @@
+namespace image
+
+/// The scalar IJG range table folds samples to signed ten bits before
+/// clipping; the native packed IDCT saturates directly. The two readers
+/// also differ on whether to round the final CMYK product.
+@derive(Copy, Eq)
+pub enum JpegConversion { Scalar, Pillow }
+
+@derive(Copy)
+pub struct JpegOptions {
+    scale: u32 = 8,
+    conversion: JpegConversion = .Pillow,
+}
+
+/// Decode at 1, 2, 4 or 8 eighths.
+pub fn jpeg_decode_with(bytes: [u8], caps: Caps, options: JpegOptions) -> Image fails { Error } {
+    if !is_jpeg(bytes) { fail Error.Unsupported }
+    let (header, frame) = jpeg.read_frame(bytes, caps)?
+    jpeg.decode_frame(bytes, header, move frame, caps, options)?
+}

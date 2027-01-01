@@ -1,0 +1,558 @@
+/// Fonts: which characters a string's bytes stand for, and how wide each one is.
+namespace bpdf
+
+pub const BOLD: u8 = 1
+pub const ITALIC: u8 = 2
+pub const MONO: u8 = 4
+
+/// Values in `enc` and `uni` at or above this are `SEQ + (start << 6 | length)` in `seqs`.
+pub const SEQ: u32 = 2_147_483_648
+
+@derive(Copy, Eq, Show)
+pub struct CodeRange { pub bytes: u64, pub lo: u32, pub hi: u32 }
+
+pub struct Font {
+    pub name: str = "",
+    /// Characters drawn with this font, and those whose text is unknown.
+    pub used: u64 = 0,
+    pub unknown: u64 = 0,
+    pub flags: u8 = 0,
+    /// Whether the font is composite: codes come from `ranges`, two bytes each by default.
+    pub wide: bool = false,
+    pub ranges: Vec<CodeRange> = [],
+    /// Simple fonts: the character of each byte, 0 for unknown.
+    pub enc: Vec<u32> = [],
+    pub widths: Vec<f64> = [],
+    /// Composite fonts: character and width by code.
+    pub uni: Map<u32, u32> = Map.new(),
+    pub cid: Map<u32, u32> = Map.new(),
+    pub cid_widths: Map<u32, f64> = Map.new(),
+    pub cids_known: bool = true,
+    pub default_width: f64 = 1000.0,
+    /// The codes are UTF-16 themselves.
+    pub code_is_text: bool = false,
+    pub seqs: Vec<u32> = [],
+    /// Glyph units to text units, 1/1000 for all but Type3.
+    pub unit: f64 = 0.001,
+}
+
+pub fn glyph_table() -> Map<str, u32> {
+    let m: Map<str, u32> = Map.with_capacity(1024)
+    for line in GLYPH_NAMES {
+        let d: [u8] = line
+        let i: u64 = 0
+        while i < d.len() {
+            let a = i
+            while i < d.len() && d[i] != ' ' { i += 1 }
+            let name_end = i
+            i += 1
+            let v: u32 = 0
+            while i < d.len() && d[i] != ' ' {
+                v = v * 10 + (d[i] - '0').to_u32()
+                i += 1
+            }
+            i += 1
+            m.insert(std.text.from_utf8_lossy(d[a..name_end]), v)
+        }
+    }
+    m
+}
+
+/// The character a glyph name stands for: known names, `uni20AC`, `u1F600`, and any of them
+/// with a `.suffix`. 0 when there is none.
+pub fn glyph_char(names: Map<str, u32>, name: str) -> u32 {
+    if names.get_cloned_str(name) is .Some(v) { return v }
+    let d: [u8] = name
+    let end = d.len()
+    for i in 1..d.len() { if d[i] == '.' { end = i; break } }
+    if end < d.len() { return glyph_char(names, std.text.from_utf8_lossy(d[..end])) }
+    if d.len() >= 7 && d[0] == 'u' && d[1] == 'n' && d[2] == 'i' { return hex_value(d[3..7]) }
+    if d.len() >= 5 && d.len() <= 7 && d[0] == 'u' { return hex_value(d[1..]) }
+    0
+}
+
+/// The value of hex digits, or 0 if any isn't one.
+pub fn hex_value(d: [u8]) -> u32 {
+    let v: u32 = 0
+    for b in d {
+        let h = hex_val(b)
+        if h > 15 { return 0 }
+        v = v * 16 + h.to_u32()
+    }
+    v
+}
+
+/// Adds text to `f.seqs` when it isn't exactly one character, and gives the value to store.
+priv fn store_text(mut seqs: Vec<u32>, utf16: [u8]) -> u32 {
+    let chars: Vec<u32> = []
+    let i: u64 = 0
+    while i + 1 < utf16.len() {
+        let u = utf16[i].to_u32() * 256 + utf16[i + 1].to_u32()
+        i += 2
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < utf16.len() {
+            let lo = utf16[i].to_u32() * 256 + utf16[i + 1].to_u32()
+            if lo >= 0xDC00 && lo < 0xE000 {
+                i += 2
+                chars.push(0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00))
+            }
+        } else if u != 0 { chars.push(u) }
+    }
+    if utf16.len() == 1 { chars.push(utf16[0].to_u32()) }
+    if chars.len() == 0 { return 0 }
+    if chars.len() == 1 { return chars[0] }
+    let start = seqs.len().to_u32()
+    let n = std.num.min<u64>(chars.len(), 63)
+    for k in 0..n { seqs.push(chars[k]) }
+    SEQ + (start << 6) + n.to_u32()
+}
+
+priv fn code_of(d: [u8]) -> u32 {
+    let v: u32 = 0
+    for b in d { v = (v << 8) | b.to_u32() }
+    v
+}
+
+/// Reads a CMap: `bf*` lines (code to text) into `uni`, `cid*` lines (code to glyph) into `cid`.
+pub fn read_cmap(d: [u8], mut ranges: Vec<CodeRange>, mut uni: Map<u32, u32>, mut cid: Map<u32, u32>, mut seqs: Vec<u32>) {
+    let s = Scanner.new()
+    // 0 outside a section, then 1 codespace, 2 bfchar, 3 bfrange, 4 cidchar, 5 cidrange.
+    let mode: u8 = 0
+    let args: Vec<Tok> = []
+    let in_array = false
+    loop () {
+        let t = next_tok(d, mut s)
+        if t is .End { break }
+        if t is .Op { start, end, .. } {
+            let w = d[start..end]
+            mode = if w.eq("begincodespacerange") { 1 } else if w.eq("beginbfchar") { 2 } else if w.eq("beginbfrange") { 3 }
+                else if w.eq("begincidchar") { 4 } else if w.eq("begincidrange") { 5 } else { 0 }
+            args.clear()
+            s.pool.clear()
+            in_array = false
+            continue()
+        }
+        if mode == 0 {
+            s.pool.clear()
+            continue()
+        }
+        if t is .ArrOpen { in_array = true }
+        args.push(t)
+        if t is .ArrClose { in_array = false }
+        if in_array { continue() }
+        let want: u64 = if mode == 3 || mode == 5 { 3 } else { 2 }
+        if args.len() < want { continue() }
+        let pool = s.pool.view_of()
+        if args[0] is .Str { start: a0, len: an } {
+            let lo = code_of(pool[a0..(a0 + an)])
+            if mode == 1 {
+                if args[1] is .Str { start: b0, len: bn } { ranges.push(CodeRange { bytes: an, lo, hi: code_of(pool[b0..(b0 + bn)]) }) }
+            } else if mode == 2 {
+                if args[1] is .Str { start: b0, len: bn } { uni.insert(lo, store_text(mut seqs, pool[b0..(b0 + bn)])) }
+            } else if mode == 4 {
+                if args[1] is .Num(v) { cid.insert(lo, v.to_u32()) }
+            } else if args[1] is .Str { start: b0, len: bn } {
+                let hi = code_of(pool[b0..(b0 + bn)])
+                let count: u32 = if hi >= lo && hi - lo < 65536 { hi - lo + 1 } else { 0 }
+                if mode == 5 {
+                    if args[2] is .Num(v) {
+                        let base = v.to_u32()
+                        for k in 0..count { cid.insert(lo + k, base + k) }
+                    }
+                } else if args[2] is .Str { start: c0, len: cn } {
+                    let text = std.bytes.Bytes.new()
+                    text.push_bytes(pool[c0..(c0 + cn)])
+                    let base = store_text(mut seqs, text.view_of())
+                    if base < SEQ {
+                        if base != 0 || count > 1 { for k in 0..count { uni.insert(lo + k, base + k) } }
+                    } else {
+                        // Only the last character counts up.
+                        let from = ((base - SEQ) >> 6).to_u64()
+                        let n = ((base - SEQ) & 63).to_u64()
+                        uni.insert(lo, base)
+                        for k in 1..count {
+                            let at = seqs.len().to_u32()
+                            for j in 0..n {
+                                let c = seqs[from + j]
+                                seqs.push(if j + 1 == n { c + k } else { c })
+                            }
+                            uni.insert(lo + k, SEQ + (at << 6) + n.to_u32())
+                        }
+                    }
+                } else if args[2] is .ArrOpen {
+                    let k: u32 = 0
+                    for j in 3..args.len() {
+                        if args[j] is .Str { start: c0, len: cn } {
+                            uni.insert(lo + k, store_text(mut seqs, pool[c0..(c0 + cn)]))
+                            k += 1
+                        }
+                    }
+                }
+            }
+        }
+        args.clear()
+        s.pool.clear()
+        continue()
+    }
+}
+
+priv fn has(hay: str, needle: str) -> bool { std.text.contains(hay, needle) }
+
+/// The style a font's name and descriptor give it.
+priv fn style_of(name: str, flags: u64, weight: f64) -> u8 {
+    let out: u8 = 0
+    if has(name, "Bold") || has(name, "bold") || has(name, "Black") || has(name, "Heavy") || has(name, "Semibold") || has(name, "SemiBold") || has(name, "CMBX") || has(name, "-Bd") || has(name, "NimbusRomNo9L-Medi") || has(name, "Demi") || weight >= 600.0 || (flags & 262144) != 0 { out |= BOLD }
+    if has(name, "Italic") || has(name, "Oblique") || has(name, "CMTI") || has(name, "-It") || (flags & 64) != 0 { out |= ITALIC }
+    if has(name, "Courier") || has(name, "Mono") || has(name, "Consolas") || has(name, "Menlo") || has(name, "CMTT") || has(name, "Monaco") || (flags & 1) != 0 { out |= MONO }
+    out
+}
+
+/// The built-in encoding of a Type1 font program: its `dup 65 /A put` lines.
+priv fn type1_encoding(d: [u8], names: Map<str, u32>, mut enc: Vec<u32>) {
+    let s = Scanner.new()
+    let last: f64 = -1.0
+    let in_table = false
+    loop () {
+        let t = next_tok(d, mut s)
+        match t {
+            .End => break,
+            .Num(v) => { last = v },
+            .Name { start, len } => {
+                let pool = s.pool.view_of()
+                if pool[start..(start + len)].eq("Encoding") { in_table = true }
+                else if in_table && last >= 0.0 && last < 256.0 {
+                    let c = glyph_char(names, std.text.from_utf8_lossy(pool[start..(start + len)]))
+                    if c != 0 { enc[last.to_u64()] = c }
+                    last = -1.0
+                }
+                s.pool.clear()
+            },
+            .Op { start, end, .. } => {
+                let w = d[start..end]
+                if w.eq("eexec") { break }
+                if in_table && (w.eq("def") || w.eq("readonly")) { break }
+            },
+            _ => {},
+        }
+        continue()
+    }
+}
+
+/// The width of a standard-font character when the PDF gives none.
+priv fn standard_width(name: str, flags: u8, ch: u32) -> f64 {
+    if (flags & MONO) != 0 { return 600.0 }
+    let bold = (flags & BOLD) != 0
+    let serif = has(name, "Times") || has(name, "Serif") || has(name, "Roman") || has(name, "Georgia") || has(name, "Garamond")
+    let c: u32 = if ch == 0x2019 || ch == 0x2018 { 39 } else { ch }
+    if c < 32 || c > 126 { return if c == 0x2022 { 350.0 } else if c == 0x2014 { 1000.0 } else if serif { 500.0 } else { 556.0 } }
+    let i = (c - 32).to_u64()
+    if serif { if bold { W_TIMES_BOLD[i] } else { W_TIMES[i] } } else if bold { W_HELVETICA_BOLD[i] } else { W_HELVETICA[i] }
+}
+
+pub fn load_font(data: [u8], mut doc: pdf.Doc, names: Map<str, u32>, id: pdf.ObjId) -> Font {
+    let f = Font {}
+    let base_name = match entry(data, mut doc, id, "BaseFont") { .Some(n) => name_text(data, doc, n), .None => "" }
+    if entry_is(data, mut doc, id, "Subtype", "Type0") { load_wide(data, mut doc, names, id, base_name, mut f) }
+    else { load_simple(data, mut doc, names, id, base_name, mut f) }
+    f.name = base_name
+    f
+}
+
+priv fn descriptor_style(data: [u8], mut doc: pdf.Doc, holder: pdf.ObjId, name: str) -> (u8, Option<pdf.ObjId>) {
+    let desc = entry(data, mut doc, holder, "FontDescriptor")
+    let bits: u64 = 0
+    let weight: f64 = 0.0
+    if desc is .Some(d) {
+        bits = entry_num(data, mut doc, d, "Flags", 0.0).to_u64()
+        weight = entry_num(data, mut doc, d, "FontWeight", 0.0)
+    }
+    (style_of(name, bits, weight), desc)
+}
+
+priv fn load_simple(data: [u8], mut doc: pdf.Doc, names: Map<str, u32>, id: pdf.ObjId, base_name: str, mut f: Font) {
+    let (flags, desc) = descriptor_style(data, mut doc, id, base_name)
+    f.flags = flags
+    let is_symbol = has(base_name, "Symbol") && !has(base_name, "Segoe")
+    let type3 = entry_is(data, mut doc, id, "Subtype", "Type3")
+    let truetype = entry_is(data, mut doc, id, "Subtype", "TrueType")
+    // Which table the bytes start from.
+    let table: u8 = if is_symbol { 3 } else if truetype { 1 } else { 0 }
+    let enc_id = entry(data, mut doc, id, "Encoding")
+    let named: Option<pdf.ObjId> = .None
+    let own_table = enc_id is .None
+    if enc_id is .Some(e) {
+        if pdf.arena_get(doc.arena, e) is .Name(_) { named = .Some(e) } else {
+            named = entry(data, mut doc, e, "BaseEncoding")
+            own_table = named is .None
+        }
+    }
+    if named is .Some(e) {
+        if is_name(data, doc, e, "WinAnsiEncoding") { table = 1 }
+        else if is_name(data, doc, e, "MacRomanEncoding") { table = 2 }
+        else if is_name(data, doc, e, "StandardEncoding") { table = 0 }
+    }
+    for i in 0..256 {
+        let c: u32 = if type3 { 0 } else if table == 1 { WIN_ANSI[i] } else if table == 2 { MAC_ROMAN[i] } else if table == 3 { SYMBOL[i] } else { STANDARD[i] }
+        f.enc.push(c)
+    }
+    if own_table {
+        if desc is .Some(d) {
+            if entry(data, mut doc, d, "FontFile") is .Some(prog) {
+                let bytes = stream_bytes(data, mut doc, prog) catch { _ => [] }
+                type1_encoding(bytes.view_of(), names, mut f.enc)
+            } else if entry(data, mut doc, d, "FontFile3") is .Some(prog) {
+                let bytes = stream_bytes(data, mut doc, prog) catch { _ => [] }
+                let own = compact_chars(bytes.view_of(), names)
+                for i in 0..own.by_code.len() { if own.by_code[i] != 0 { f.enc[i] = own.by_code[i] } }
+            }
+        }
+    }
+    // Codes named only by glyph number, such as "g40".
+    let numbered: Vec<(u64, u32)> = []
+    // Old bitmap fonts name each letter by its own code, such as "a65" for code 65.
+    let own_codes: Vec<u64> = []
+    let other_names: u64 = 0
+    if enc_id is .Some(e) {
+        if entry(data, mut doc, e, "Differences") is .Some(diffs) {
+            let code: u64 = 0
+            for it in items_of(doc, diffs) {
+                match pdf.arena_get(doc.arena, it) {
+                    .Int(v) => { code = if v >= 0 { v.to_u64() } else { 0 } },
+                    .Name(_) => {
+                        if code < 256 {
+                            let name = name_text(data, doc, it)
+                            f.enc[code] = named_char(names, name, mut f.seqs)
+                            if type3 && name != ".notdef" { if name == "a$code" { own_codes.push(code) } else { other_names += 1 } }
+                            if f.enc[code] == 0 { if numbered_glyph(name) is .Some(g) { numbered.push((code, g)) } }
+                        }
+                        code += 1
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    if own_codes.len() > 2 && other_names == 0 {
+        for c in own_codes {
+            f.enc[c] = if c == 39 { 0x2019 } else if c == 96 { 0x2018 } else if c > 32 && c < 127 { c.to_u32() } else if c >= 27 && c <= 31 { TEX_LIGATURES[c - 27] } else if c >= 11 && c <= 15 { TEX_LIGATURES[c - 11] } else { f.enc[c] }
+        }
+    }
+    if entry(data, mut doc, id, "ToUnicode") is .Some(tu) {
+        let bytes = stream_bytes(data, mut doc, tu) catch { _ => [] }
+        let ranges: Vec<CodeRange> = []
+        let uni: Map<u32, u32> = Map.new()
+        let cid: Map<u32, u32> = Map.new()
+        read_cmap(bytes.view_of(), mut ranges, mut uni, mut cid, mut f.seqs)
+        // Codes a subset font leaves out of its own map are glyph numbers, not letters.
+        if truetype && enc_id is .None && base_name.len() > 7 && uni.len() > 0 {
+            let d: [u8] = base_name
+            if d[6] == '+' { for i in 0..256 { f.enc[i] = 0 } }
+        }
+        for i in 0..256 {
+            if uni.get_cloned(i.to_u32()) is .Some(v) { if v != 0 && v != 0xFFFD { f.enc[i] = v } }
+        }
+    }
+    if type3 {
+        if entry(data, mut doc, id, "FontMatrix") is .Some(m) {
+            let ms = items_of(doc, m)
+            if ms.len() > 0 {
+                let a = number(data, mut doc, ms[0]) ?? 0.001
+                if a != 0.0 { f.unit = a.abs() }
+            }
+        }
+    }
+    let first = entry_num(data, mut doc, id, "FirstChar", 0.0).to_u64()
+    let missing: f64 = match desc { .Some(d) => entry_num(data, mut doc, d, "MissingWidth", 0.0), .None => 0.0 }
+    let given: Vec<pdf.ObjId> = match entry(data, mut doc, id, "Widths") { .Some(w) => items_of(doc, w), .None => [] }
+    for i in 0..256 {
+        let w: f64 = if given.len() == 0 {
+            standard_width(base_name, flags, f.enc[i])
+        } else if i >= first && i - first < given.len() {
+            number(data, mut doc, given[i - first]) ?? missing
+        } else { missing }
+        f.widths.push(w)
+    }
+    // Every letter as wide as every other: a typewriter font, whatever its name.
+    if given.len() > 0 && !type3 {
+        let same: f64 = 0.0
+        let letters: u64 = 0
+        for i in 65..123 {
+            if f.widths[i] <= 0.0 || (i > 90 && i < 97) { continue }
+            if letters == 0 { same = f.widths[i] }
+            if f.widths[i] != same { letters = 0; break }
+            letters += 1
+        }
+        if letters >= 8 { f.flags |= MONO }
+    }
+    if numbered.len() > 0 {
+        let w: Map<u32, f64> = Map.new()
+        for (c, g) in numbered { w.insert(g, f.widths[c]) }
+        if usual_order(w) { for (c, g) in numbered { if f.enc[c] == 0 && g >= 3 && g <= 97 { f.enc[c] = g + 29 } } }
+    }
+}
+
+/// Like `glyph_char`, and also reads joined names such as "f_i".
+priv fn named_char(names: Map<str, u32>, name: str, mut seqs: Vec<u32>) -> u32 {
+    let one = glyph_char(names, name)
+    if one != 0 { return one }
+    let d: [u8] = name
+    let end = d.len()
+    for i in 1..d.len() { if d[i] == '.' { end = i; break } }
+    let parts: Vec<u32> = []
+    let a: u64 = 0
+    for i in 0..(end + 1) {
+        if i == end || d[i] == '_' {
+            let c = if i > a { glyph_char(names, std.text.from_utf8_lossy(d[a..i])) } else { 0 }
+            if c == 0 || parts.len() > 8 { return 0 }
+            parts.push(c)
+            a = i + 1
+        }
+    }
+    if parts.len() < 2 { return 0 }
+    let start = seqs.len().to_u32()
+    for c in parts { seqs.push(c) }
+    SEQ + (start << 6) + parts.len().to_u32()
+}
+
+/// ff, fi, fl, ffi and ffl, at 11 or 27 in TeX's fonts.
+const TEX_LIGATURES: [u32; 5] = [0xFB00, 0xFB01, 0xFB02, 0xFB03, 0xFB04]
+
+/// The number in a glyph name such as "g40" or "glyph40".
+priv fn numbered_glyph(name: str) -> Option<u32> {
+    let d: [u8] = name
+    let i: u64 = 0
+    while i < d.len() && !is_digit(d[i]) { i += 1 }
+    if i == 0 || i == d.len() || d.len() - i > 5 || !(d[..i].eq("g") || d[..i].eq("glyph") || d[..i].eq("gid") || d[..i].eq("cid")) { return .None }
+    let v: u32 = 0
+    for k in i..d.len() {
+        if !is_digit(d[k]) { return .None }
+        v = v * 10 + (d[k] - '0').to_u32()
+    }
+    .Some(v)
+}
+
+/// Most TrueType fonts number their glyphs in one order: 3 is the space, 4 is "!", up to 97 for
+/// "~". Says whether these widths by glyph number fit it: thin letters thin, wide letters wide.
+priv fn usual_order(w: Map<u32, f64>) -> bool {
+    let thin: f64 = 0.0
+    let wide: f64 = 1.0e9
+    let n: u64 = 0
+    // f i j l t r, then m w M W
+    for g in [73u32, 76, 77, 79, 87, 85] { if w.get_cloned(g) is .Some(v) { if v > thin { thin = v }; n += 1 } }
+    let thins = n
+    for g in [80u32, 90, 48, 58] { if w.get_cloned(g) is .Some(v) { if v < wide { wide = v }; n += 1 } }
+    // Common letters sit between the two.
+    let fits: u64 = 0
+    let seen: u64 = 0
+    for g in [68u32, 72, 81, 82, 86] { if w.get_cloned(g) is .Some(v) { seen += 1; if v >= thin && v <= wide { fits += 1 } } }
+    thins >= 2 && n > thins && seen >= 3 && fits == seen && thin * 1.3 < wide
+}
+
+/// Without a text map, asks the embedded font which character each glyph is.
+priv fn glyphs_from_file(data: [u8], mut doc: pdf.Doc, names: Map<str, u32>, kid: pdf.ObjId, desc: pdf.ObjId, mut f: Font) {
+    if entry(data, mut doc, desc, "FontFile2") is .Some(prog) {
+        let bytes = stream_bytes(data, mut doc, prog) catch { _ => return }
+        let by_glyph = truetype_chars(bytes.view_of())
+        // Codes usually are glyph numbers; a table can say otherwise.
+        let table: Vec<u8> = []
+        if entry(data, mut doc, kid, "CIDToGIDMap") is .Some(m) {
+            if pdf.arena_get(doc.arena, m) is .Stream { .. } { table = stream_bytes(data, mut doc, m) catch { _ => [] } }
+        }
+        if table.len() > 0 {
+            for c in 0..(table.len() / 2) {
+                let g = table[2 * c].to_u32() * 256 + table[2 * c + 1].to_u32()
+                if g != 0 { if by_glyph.get_cloned(g) is .Some(ch) { f.uni.insert(c.to_u32(), ch) } }
+            }
+        } else { f.uni = move by_glyph }
+        return
+    }
+    if entry(data, mut doc, desc, "FontFile3") is .Some(prog) {
+        let bytes = stream_bytes(data, mut doc, prog) catch { _ => return }
+        let own = compact_chars(bytes.view_of(), names)
+        for i in 0..own.by_glyph.len() { if own.by_glyph[i] != 0 { f.uni.insert(i.to_u32(), own.by_glyph[i]) } }
+    }
+}
+
+priv fn load_wide(data: [u8], mut doc: pdf.Doc, names: Map<str, u32>, id: pdf.ObjId, base_name: str, mut f: Font) {
+    f.wide = true
+    if entry(data, mut doc, id, "Encoding") is .Some(e) {
+        if pdf.arena_get(doc.arena, e) is .Name(_) {
+            let n = name_text(data, doc, e)
+            f.code_is_text = has(n, "UCS2") || has(n, "UTF16")
+            f.cids_known = has(n, "Identity")
+        } else {
+            let bytes = stream_bytes(data, mut doc, e) catch { _ => [] }
+            let none: Map<u32, u32> = Map.new()
+            read_cmap(bytes.view_of(), mut f.ranges, mut none, mut f.cid, mut f.seqs)
+        }
+    }
+    if entry(data, mut doc, id, "ToUnicode") is .Some(tu) {
+        if pdf.arena_get(doc.arena, tu) is .Stream { .. } {
+            let bytes = stream_bytes(data, mut doc, tu) catch { _ => [] }
+            let skip_ranges: Vec<CodeRange> = []
+            let skip_cid: Map<u32, u32> = Map.new()
+            read_cmap(bytes.view_of(), mut skip_ranges, mut f.uni, mut skip_cid, mut f.seqs)
+        }
+    }
+    let .Some(kids) = entry(data, mut doc, id, "DescendantFonts") else { return }
+    let list = items_of(doc, kids)
+    if list.len() == 0 { return }
+    let .Some(kid) = resolve(data, mut doc, list[0]) else { return }
+    let (flags, desc) = descriptor_style(data, mut doc, kid, base_name)
+    f.flags = flags
+    f.default_width = entry_num(data, mut doc, kid, "DW", 1000.0)
+    if f.uni.is_empty() && !f.code_is_text { if desc is .Some(d) { glyphs_from_file(data, mut doc, names, kid, d, mut f) } }
+    let .Some(w) = entry(data, mut doc, kid, "W") else { return }
+    let ws = items_of(doc, w)
+    let i: u64 = 0
+    while i + 1 < ws.len() {
+        let a = (number(data, mut doc, ws[i]) ?? 0.0).to_u32()
+        let .Some(second) = resolve(data, mut doc, ws[i + 1]) else { break }
+        if pdf.arena_get(doc.arena, second) is .Array { .. } {
+            let k: u32 = 0
+            for it in items_of(doc, second) {
+                f.cid_widths.insert(a + k, number(data, mut doc, it) ?? f.default_width)
+                k += 1
+            }
+            i += 2
+        } else {
+            if i + 2 >= ws.len() { break }
+            let b = (number(data, mut doc, second) ?? 0.0).to_u32()
+            let v = number(data, mut doc, ws[i + 2]) ?? f.default_width
+            if b >= a && b - a < 65536 { for c in a..(b + 1) { f.cid_widths.insert(c, v) } }
+            i += 3
+        }
+    }
+    if f.uni.is_empty() && !f.code_is_text && f.cids_known {
+        if usual_order(f.cid_widths) { for g: u32 in 3..98 { f.uni.insert(g, g + 29) } }
+    }
+}
+
+/// The code at `s[i..]` and how many bytes it takes.
+pub fn next_code(f: Font, s: [u8], i: u64) -> (u32, u64) {
+    if !f.wide { return (s[i].to_u32(), 1) }
+    let v: u32 = 0
+    if f.ranges.len() > 0 {
+        for n in 1..5 {
+            if i + n > s.len() { break }
+            v = (v << 8) | s[i + n - 1].to_u32()
+            for r in f.ranges { if r.bytes == n && v >= r.lo && v <= r.hi { return (v, n) } }
+        }
+    }
+    if i + 1 >= s.len() { return (s[i].to_u32(), 1) }
+    (s[i].to_u32() * 256 + s[i + 1].to_u32(), 2)
+}
+
+/// The width of a code, as a share of the font size.
+pub fn code_width(f: Font, code: u32) -> f64 {
+    if !f.wide { return f.widths[code.to_u64()] * f.unit }
+    let c = if f.cid.is_empty() { code } else { f.cid.get_cloned(code) ?? 0 }
+    if !f.cids_known { return f.default_width * f.unit }
+    (f.cid_widths.get_cloned(c) ?? f.default_width) * f.unit
+}
+
+/// The character value of a code (see `SEQ`), 0 when the PDF doesn't say.
+pub fn code_char(f: Font, code: u32) -> u32 {
+    if !f.wide { return f.enc[code.to_u64()] }
+    if f.uni.get_cloned(code) is .Some(v) { return v }
+    if f.code_is_text { code } else { 0 }
+}

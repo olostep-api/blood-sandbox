@@ -1,0 +1,532 @@
+/// Writes lines as Markdown (headings, lists, tables, code, joined paragraphs) or as plain text.
+namespace bpdf
+
+@derive(Copy, Eq, Show)
+pub struct Style {
+    pub markdown: bool,
+    /// Keep page headers, footers and page numbers that repeat across pages.
+    pub keep_repeats: bool,
+    /// Read scans by their pictures even if they hold a text layer.
+    pub pictures_only: bool,
+}
+
+fn put(mut out: std.bytes.Bytes, text: [u32]) { for c in text { let _ = out.push_scalar(c) } }
+
+fn is_num(c: u32) -> bool { c >= '0' && c <= '9' }
+fn is_lower(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 0xDF && c <= 0xFF && c != 0xF7) || (c >= 0x3B1 && c <= 0x3C9) || (c >= 0x430 && c <= 0x45F) }
+fn is_upper(c: u32) -> bool { (c >= 'A' && c <= 'Z') || (c >= 0xC0 && c <= 0xDE && c != 0xD7) || (c >= 0x391 && c <= 0x3A9) || (c >= 0x400 && c <= 0x42F) }
+fn is_letter(c: u32) -> bool { is_lower(c) || is_upper(c) || c > 0x24F }
+/// Thai, Lao, Burmese and Khmer, which put no spaces between words.
+fn is_unspaced(c: u32) -> bool { (c >= 0xE00 && c <= 0xEFF) || (c >= 0x1000 && c <= 0x109F) || (c >= 0x1780 && c <= 0x17FF) }
+fn is_cjk(c: u32) -> bool { (c >= 0x3000 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF) }
+fn ends_sentence(c: u32) -> bool { c == '.' || c == '!' || c == '?' || c == ':' || c == ';' || c == 0x3002 || c == 0x201D || c == '"' || c == ')' }
+
+/// How many characters of a list mark the text starts with, spaces after it included. 0 for none.
+fn mark_len(t: [u32]) -> u64 {
+    if t.len() == 0 { return 0 }
+    let c = t[0]
+    if c == 0x2022 || c == 0x25CF || c == 0x25AA || c == 0x25A0 || c == 0x25E6 || c == 0x25CB || c == 0x2023 || c == 0x2043 || c == 0x2713 || c == 0x27A2 || c == 0x25BA {
+        let i: u64 = 1
+        while i < t.len() && t[i] == 32 { i += 1 }
+        return i
+    }
+    if (c == '-' || c == 0x2013 || c == '*' || c == 'o') && t.len() > 2 && t[1] == 32 && t[2] != 32 && (c != 'o' || is_upper(t[2])) { return 2 }
+    0
+}
+
+/// The length of a leading "3.", "12)", "(a)" or "iv." with its space, 0 for none.
+fn number_len(t: [u32]) -> u64 {
+    let i: u64 = 0
+    let paren = t.len() > 0 && t[0] == '('
+    if paren { i = 1 }
+    let from = i
+    while i < t.len() && i - from < 3 && is_num(t[i]) { i += 1 }
+    if i == from && i < t.len() && is_letter(t[i]) && t[i] < 128 && i + 1 < t.len() && (t[i + 1] == ')' || (paren && t[i + 1] == ')')) { i += 1 }
+    if i == from || i + 1 >= t.len() { return 0 }
+    if t[i] != ')' && (t[i] != '.' || paren) { return 0 }
+    if t[i + 1] != 32 { return 0 }
+    i + 2
+}
+
+/// Whether a cell is only a mark that belongs to the text after it: "•", "2.1", "(b)", "A.".
+fn is_label(t: [u32]) -> bool {
+    if t.len() == 0 || t.len() > 8 { return false }
+    if t.len() == 1 && (mark_len(t) > 0 || t[0] == '-' || t[0] == 0x2013 || t[0] == '*' || t[0] == 'o') { return true }
+    let digits: u64 = 0
+    let letters: u64 = 0
+    for c in t {
+        if is_num(c) { digits += 1 } else if is_letter(c) { letters += 1 } else if c != '.' && c != '(' && c != ')' { return false }
+    }
+    let last = t[t.len() - 1]
+    (digits > 0 && letters <= 1) || (letters == 1 && (last == '.' || last == ')'))
+}
+
+/// Turns an unnamed symbol before some text into a bullet and drops the others.
+fn settle_unknown(mut l: Line) {
+    let many = l.cells.len() > 1
+    let kept: Vec<Cell> = []
+    let first = true
+    for c in l.cells {
+        let t: Vec<u32> = []
+        let n = c.text.len()
+        for i in 0..n {
+            if c.text[i] != UNKNOWN { t.push(c.text[i]) }
+            else if first && i == 0 && ((n == 1 && many) || (n > 2 && c.text[1] == 32)) { t.push(0x2022) }
+        }
+        first = false
+        if t.len() > 0 { kept.push(Cell { x0: c.x0, x1: c.x1, text: move t }) }
+    }
+    l.cells = move kept
+}
+
+/// Shortens the dots of a contents line to " ... " and marks the line.
+fn settle_dots(mut l: Line) {
+    let t = joined(l)
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] != '.' { i += 1; continue }
+        let j = i
+        let dots: u64 = 0
+        while j < t.len() && (t[j] == '.' || t[j] == 32) { if t[j] == '.' { dots += 1 }; j += 1 }
+        if dots >= 5 {
+            if i == 0 || j - i > 400 { return }
+            let short: Vec<u32> = []
+            let end = i
+            while end > 0 && t[end - 1] == 32 { end -= 1 }
+            for k in 0..end { short.push(t[k]) }
+            for c in b" ... " { short.push(c.to_u32()) }
+            for k in j..t.len() { short.push(t[k]) }
+            l.cells = [Cell { x0: l.x0, x1: l.x1, text: move short }]
+            l.contents = true
+            return
+        }
+        i = j
+    }
+}
+
+/// Joins a leading mark or section number to the text after it.
+fn join_labels(mut lines: Vec<Line>) {
+    for i in 0..lines.len() {
+        if lines[i].cells.len() != 2 { continue }
+        if !is_label(lines[i].cells[0].text.view_of()) { continue }
+        if lines[i].cells[1].x0 - lines[i].cells[0].x1 > 5.0 * lines[i].size { continue }
+        // A lone number beside a lone number is a table row, not a heading.
+        let words = false
+        for c in lines[i].cells[1].text { if is_letter(c) { words = true; break } }
+        if !words { continue }
+        let text: Vec<u32> = lines[i].cells[0].text.clone()
+        text.push(32)
+        for c in lines[i].cells[1].text { text.push(c) }
+        let cell = Cell { x0: lines[i].x0, x1: lines[i].x1, text: move text }
+        lines[i].cells = [move cell]
+    }
+}
+
+fn text_len(l: Line) -> u64 {
+    let n: u64 = 0
+    for c in l.cells { n += c.text.len() }
+    n
+}
+
+fn half_points(size: f64) -> u32 { (size * 2.0 + 0.5).to_u32() }
+
+/// The size most of the document's text is set in.
+fn body_size(lines: Vec<Line>) -> f64 {
+    let count: Vec<u64> = Vec.filled(400, 0)
+    for l in lines { count[std.num.min<u64>(half_points(l.size).to_u64(), 399)] += text_len(l) }
+    let best: u64 = 0
+    for i in 0..400 { if count[i] > count[best] { best = i } }
+    best.to_f64() / 2.0
+}
+
+/// Heading sizes, biggest first, each covering sizes close to it.
+fn heading_sizes(lines: Vec<Line>, body: f64) -> Vec<f64> {
+    let sizes: Vec<f64> = []
+    for l in lines {
+        if l.size < body * 1.12 || !can_head(l) { continue }
+        let known = false
+        for s in sizes { if (s - l.size).abs() < 0.04 * s { known = true; break } }
+        if !known { sizes.push(l.size) }
+    }
+    sizes.sort_by { a, b => by_height(b, a) }
+    // At most four levels: sizes close to each other share one.
+    while sizes.len() > 4 {
+        let at: u64 = 1
+        for i in 1..sizes.len() { if sizes[i - 1] / sizes[i] < sizes[at - 1] / sizes[at] { at = i } }
+        let _ = sizes.remove(at) catch { _ => 0.0 }
+    }
+    sizes
+}
+
+/// Whether a line could be a heading: short enough and with a word in it.
+fn can_head(l: Line) -> bool {
+    if l.cells.len() != 1 || l.mono || l.contents { return false }
+    let t = l.cells[0].text.view_of()
+    if t.len() > 160 || t.len() < 2 { return false }
+    let letters: u64 = 0
+    for c in t { if is_letter(c) { letters += 1 } }
+    letters >= 2 && letters * 2 >= t.len()
+}
+
+fn heading_level(l: Line, body: f64, sizes: Vec<f64>) -> u64 {
+    if !can_head(l) { return 0 }
+    if l.size >= body * 1.12 {
+        let best: u64 = 0
+        for i in 0..sizes.len() { if (sizes[i] - l.size).abs() < (sizes[best] - l.size).abs() { best = i } }
+        return best + 1
+    }
+    let t = l.cells[0].text.view_of()
+    let last = t[t.len() - 1]
+    if l.bold && l.size >= body * 0.95 && t.len() <= 100 && last != '.' && last != ',' && last != ';' && mark_len(t) == 0 { return std.num.min<u64>(sizes.len() + 1, 6) }
+    0
+}
+
+/// Marks lines that repeat at the top or bottom of many pages, page numbers included.
+fn find_repeats(lines: Vec<Line>, pages: u64) -> Vec<bool> {
+    let drop: Vec<bool> = Vec.filled(lines.len(), false)
+    if pages < 3 { return drop }
+    let seen: Map<str, u64> = Map.new()
+    let edges: Vec<u64> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let j = i
+        while j < lines.len() && lines[j].page == lines[i].page { j += 1 }
+        let on_page: Vec<u64> = []
+        for k in i..j { on_page.push(k) }
+        on_page.sort_by { a, b => by_height(lines[b].y, lines[a].y) }
+        for k in 0..on_page.len() { if k < 2 || k + 2 >= on_page.len() { edges.push(on_page[k]) } }
+        i = j
+    }
+    for e in edges {
+        let k = repeat_key(lines[e])
+        let before = seen.get_cloned(k) ?? 0
+        seen.insert(k, before + 1)
+    }
+    let need = std.num.max<u64>(3, pages / 10)
+    for e in edges { if (seen.get_cloned(repeat_key(lines[e])) ?? 0) >= need { drop[e] = true } }
+    drop
+}
+
+/// The line with its digits masked and its height, so "Page 3" and "Page 4" match.
+fn repeat_key(l: Line) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64((l.y / 6.0 + 1000.0).to_u64())
+    for c in l.cells {
+        b.push_byte(' ')
+        let in_number = false
+        for ch in c.text {
+            if is_num(ch) {
+                if !in_number { b.push_byte('#') }
+                in_number = true
+            } else {
+                in_number = false
+                let _ = b.push_scalar(ch)
+            }
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Usual distance between baselines in the block of line `i`, and the block's edges.
+/// `hanging`: entries start at the margin and their other lines are indented.
+struct Shape { lead: f64, x0: f64, x1: f64, hanging: bool }
+
+fn indented(l: Line, x0: f64) -> bool { l.x0 - x0 > 0.8 * l.size && l.x0 - x0 < 4.0 * l.size }
+
+fn shape_of(lines: Vec<Line>, from: u64, to: u64) -> Shape {
+    let gaps: Vec<f64> = []
+    let x0: f64 = 1.0e9
+    let x1: f64 = -1.0e9
+    for k in from..to {
+        if lines[k].x0 < x0 { x0 = lines[k].x0 }
+        if lines[k].x1 > x1 { x1 = lines[k].x1 }
+        if k > from {
+            let g = lines[k - 1].y - lines[k].y
+            if g > 0.7 * lines[k].size && g < 2.4 * lines[k].size { gaps.push(g / lines[k].size) }
+        }
+    }
+    gaps.sort_by { a, b => by_height(a, b) }
+    let runs_on: u64 = 0
+    let starts: u64 = 0
+    for k in (from + 1)..to {
+        if lines[k].cells.len() == 0 || lines[k - 1].cells.len() == 0 || !indented(lines[k], x0) { continue }
+        let last = lines[k - 1].cells[lines[k - 1].cells.len() - 1].text
+        if last.len() == 0 { continue }
+        if ends_sentence(last[last.len() - 1]) { starts += 1 } else if !indented(lines[k - 1], x0) { runs_on += 1 }
+    }
+    Shape { lead: if gaps.len() > 0 { gaps[gaps.len() * 2 / 5] } else { 1.2 }, x0, x1, hanging: runs_on >= 3 && runs_on > 3 * starts }
+}
+
+/// The columns of a run of rows: stretches of the page that hold text in some row.
+fn columns_of(lines: Vec<Line>, from: u64, to: u64) -> Vec<(f64, f64)> {
+    let all: Vec<(f64, f64)> = []
+    for k in from..to { for c in lines[k].cells { all.push((c.x0, c.x1)) } }
+    all.sort_by { a, b => by_height(a.0, b.0) }
+    let cols: Vec<(f64, f64)> = []
+    for (a, b) in all {
+        let n = cols.len()
+        if n > 0 && a <= cols[n - 1].1 + 0.5 { if b > cols[n - 1].1 { cols[n - 1] = (cols[n - 1].0, b) } } else { cols.push((a, b)) }
+    }
+    cols
+}
+
+/// Writes rows `from..to` as a table. False when they don't line up as one.
+fn table(lines: Vec<Line>, from: u64, to: u64, mut out: std.bytes.Bytes) -> bool {
+    let cols = columns_of(lines, from, to)
+    if cols.len() < 2 { return false }
+    let filled: u64 = 0
+    let grid: Vec<Vec<Vec<u32>>> = []
+    for k in from..to {
+        let row: Vec<Vec<u32>> = []
+        for _ in 0..cols.len() { row.push([]) }
+        for c in lines[k].cells {
+            for j in 0..cols.len() {
+                if c.x0 >= cols[j].0 - 0.01 && c.x0 <= cols[j].1 + 0.01 {
+                    if row[j].len() > 0 { row[j].push(32) } else { filled += 1 }
+                    for ch in c.text { row[j].push(ch) }
+                    break
+                }
+            }
+        }
+        // A row without a first cell carries on the row above.
+        if grid.len() > 1 && row[0].len() == 0 && lines[k - 1].y - lines[k].y < 1.45 * lines[k].size {
+            let up = grid.len() - 1
+            for j in 0..cols.len() {
+                if row[j].len() == 0 { continue }
+                if grid[up][j].len() > 0 { grid[up][j].push(32) }
+                for ch in row[j] { grid[up][j].push(ch) }
+            }
+        } else { grid.push(move row) }
+    }
+    if grid.len() < 2 || filled * 10 < (to - from) * cols.len() * 4 { return false }
+    write_grid(grid, mut out)
+    true
+}
+
+fn write_grid(grid: Vec<Vec<Vec<u32>>>, mut out: std.bytes.Bytes) {
+    for r in 0..grid.len() {
+        out.push_byte('|')
+        for j in 0..grid[r].len() {
+            out.push_byte(' ')
+            for ch in grid[r][j] {
+                if ch == '|' { out.push_byte('\\') }
+                let _ = out.push_scalar(ch)
+            }
+            out.push_str(" |")
+        }
+        out.push_byte('\n')
+        if r == 0 {
+            out.push_byte('|')
+            for _ in 0..grid[r].len() { out.push_str(" --- |") }
+            out.push_byte('\n')
+        }
+    }
+    out.push_byte('\n')
+}
+
+/// Writes fixed-width lines as a code block, keeping their indents.
+fn code(lines: Vec<Line>, from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let left: f64 = 1.0e9
+    for k in from..to { if lines[k].x0 < left { left = lines[k].x0 } }
+    out.push_str("```\n")
+    for k in from..to {
+        let at: u64 = 0
+        for c in lines[k].cells {
+            let want = ((c.x0 - left) / (0.6 * lines[k].size) + 0.5).to_u64()
+            while at < want { out.push_byte(' '); at += 1 }
+            put(mut out, c.text.view_of())
+            at += c.text.len()
+        }
+        out.push_byte('\n')
+    }
+    out.push_str("```\n\n")
+}
+
+/// The line's text with its cells apart.
+fn joined(l: Line) -> Vec<u32> {
+    let t: Vec<u32> = []
+    for c in l.cells {
+        if t.len() > 0 { t.push(32); t.push(32) }
+        for ch in c.text { t.push(ch) }
+    }
+    t
+}
+
+/// Adds a line's text to a paragraph, healing a word broken with a hyphen.
+fn extend(mut para: Vec<u32>, t: [u32]) {
+    let n = para.len()
+    if n > 0 && t.len() > 0 {
+        if para[n - 1] == '-' && n > 1 && is_letter(para[n - 2]) && is_lower(t[0]) { let _ = para.pop() catch { _ => 0 } }
+        else if para[n - 1] == '-' && n > 1 && para[n - 2] != 32 { }
+        else if !(is_cjk(para[n - 1]) && is_cjk(t[0])) && !(is_unspaced(para[n - 1]) && is_unspaced(t[0])) { para.push(32) }
+    }
+    for c in t { para.push(c) }
+}
+
+fn flush(mut para: Vec<u32>, mut out: std.bytes.Bytes, prefix: str, gap: bool) {
+    if para.len() == 0 { return }
+    out.push_str(prefix)
+    if prefix == "" && (para[0] == '#' || para[0] == '>') { out.push_byte('\\') }
+    put(mut out, para.view_of())
+    out.push_str(if gap { "\n\n" } else { "\n" })
+    para.clear()
+}
+
+/// Whether line `k` starts a new paragraph after the line before it in the same block.
+fn breaks(lines: Vec<Line>, k: u64, s: Shape) -> bool {
+    let p = k - 1
+    if lines[p].table > 0 { return true }
+    let size = lines[k].size
+    if (lines[p].size - size).abs() > 0.09 * size { return true }
+    if lines[p].bold != lines[k].bold && text_len(lines[k]) > 3 && text_len(lines[p]) > 3 { return true }
+    let dy = lines[p].y - lines[k].y
+    if dy > (s.lead + 0.35) * size || dy < 0.0 { return true }
+    let width = s.x1 - s.x0
+    if s.hanging {
+        if indented(lines[k], s.x0) { return false }
+        if indented(lines[p], s.x0) || (k + 1 < lines.len() && lines[k + 1].block == lines[k].block && indented(lines[k + 1], s.x0)) { return true }
+    }
+    if lines[k].x0 - lines[p].x0 > 0.8 * size && lines[k].x0 - s.x0 < 4.0 * size && lines[p].x1 > s.x1 - 0.1 * width { return true }
+    // The next word would have fitted on the line before, so the break was meant.
+    let t = lines[k].cells[0].text.view_of()
+    let word: u64 = 0
+    while word < t.len() && t[word] != 32 { word += 1 }
+    let per = (lines[k].cells[0].x1 - lines[k].cells[0].x0) / t.len().to_f64()
+    s.x1 - lines[p].x1 > (word.to_f64() + 1.0) * per + 0.08 * width
+}
+
+pub fn write_document(move given: Vec<Line>, pages: u64, style: Style, mut out: std.bytes.Bytes) {
+    let lines: Vec<Line> = []
+    for l in move given {
+        settle_unknown(mut l)
+        settle_dots(mut l)
+        if l.cells.len() > 0 || l.table > 0 { lines.push(move l) }
+    }
+    join_labels(mut lines)
+    let kept: Vec<Line> = []
+    let drop = if style.keep_repeats { Vec.filled(lines.len(), false) } else { find_repeats(lines, pages) }
+    let at: u64 = 0
+    for l in move lines {
+        if !drop[at] { kept.push(move l) }
+        at += 1
+    }
+    if !style.markdown {
+        for i in 0..kept.len() {
+            if i > 0 && kept[i].block != kept[i - 1].block { out.push_byte('\n') }
+            for r in kept[i].grid {
+                for j in 0..r.len() {
+                    if j > 0 { out.push_str("  ") }
+                    put(mut out, r[j].view_of())
+                }
+                out.push_byte('\n')
+            }
+            if kept[i].table > 0 { continue }
+            put(mut out, joined(kept[i]).view_of())
+            out.push_byte('\n')
+        }
+        return
+    }
+    // Typewriter letters bigger than the text are a heading, not code.
+    let usual = body_size(kept)
+    for i in 0..kept.len() { if kept[i].mono && kept[i].size >= usual * 1.12 { kept[i].mono = false } }
+    markdown(kept, mut out)
+}
+
+fn markdown(lines: Vec<Line>, mut out: std.bytes.Bytes) {
+    let body = body_size(lines)
+    let sizes = heading_sizes(lines, body)
+    let para: Vec<u32> = []
+    let prefix = ""
+    let para_size: f64 = 0.0
+    let i: u64 = 0
+    let block_end: u64 = 0
+    let shape = Shape { lead: 1.2, x0: 0.0, x1: 0.0, hanging: false }
+    while i < lines.len() {
+        let fresh = i >= block_end
+        if fresh {
+            block_end = i
+            while block_end < lines.len() && lines[block_end].block == lines[i].block { block_end += 1 }
+            shape = shape_of(lines, i, block_end)
+        }
+        if lines[i].table > 0 {
+            flush(mut para, mut out, prefix, true)
+            prefix = ""
+            write_grid(lines[i].grid, mut out)
+            i += 1
+            continue
+        }
+        let n = lines[i].cells.len()
+        if n >= 2 || (n == 1 && lines[i].mono) {
+            let j = i
+            if n >= 2 && !lines[i].mono {
+                while j < block_end && (lines[j].cells.len() >= 2 || (j > i && j + 1 < block_end && lines[j + 1].cells.len() >= 2 && lines[j].x0 > lines[i].x0 + lines[i].size && lines[j - 1].y - lines[j].y < 1.45 * lines[j].size)) { j += 1 }
+                if j - i >= 2 {
+                    let made = std.bytes.Bytes.new()
+                    if table(lines, i, j, mut made) {
+                        flush(mut para, mut out, prefix, true)
+                        prefix = ""
+                        out.push_bytes(made.view_of())
+                        i = j
+                        continue
+                    }
+                }
+            } else {
+                while j < block_end && lines[j].mono { j += 1 }
+                if j - i >= 2 {
+                    flush(mut para, mut out, prefix, true)
+                    prefix = ""
+                    code(lines, i, j, mut out)
+                    i = j
+                    continue
+                }
+            }
+        }
+        if lines[i].contents {
+            if prefix != "+" { flush(mut para, mut out, prefix, true) }
+            prefix = "+"
+            out.push_str("- ")
+            put(mut out, lines[i].cells[0].text.view_of())
+            out.push_byte('\n')
+            i += 1
+            continue
+        }
+        if prefix == "+" {
+            prefix = ""
+            out.push_byte('\n')
+        }
+        let level = heading_level(lines[i], body, sizes)
+        if level > 0 {
+            flush(mut para, mut out, prefix, true)
+            prefix = ""
+            let head: Vec<u32> = []
+            extend(mut head, lines[i].cells[0].text.view_of())
+            let j = i + 1
+            while j < block_end && head.len() < 220 && heading_level(lines[j], body, sizes) == level && lines[j - 1].y - lines[j].y < 1.6 * lines[j].size && number_len(lines[j].cells[0].text.view_of()) == 0 {
+                extend(mut head, lines[j].cells[0].text.view_of())
+                j += 1
+            }
+            for _ in 0..level { out.push_byte('#') }
+            out.push_byte(' ')
+            put(mut out, head.view_of())
+            out.push_str("\n\n")
+            i = j
+            continue
+        }
+        let t = joined(lines[i])
+        let bullet = mark_len(t.view_of())
+        let numbered = number_len(t.view_of())
+        let starts = if bullet > 0 { true } else if para.len() == 0 { true } else if fresh {
+            // A paragraph can carry on in the next column or page.
+            let last = para[para.len() - 1]
+            !((para_size - lines[i].size).abs() < 0.09 * lines[i].size && !ends_sentence(last) && t.len() > 0 && (is_lower(t[0]) || last == '-'))
+        } else if numbered > 0 && (prefix != "" || lines[i].x0 <= shape.x0 + 3.0 * lines[i].size) && ends_sentence(para[para.len() - 1]) { true } else { breaks(lines, i, shape) }
+        if starts {
+            flush(mut para, mut out, prefix, bullet == 0 || prefix == "")
+            prefix = if bullet > 0 { "- " } else { "" }
+        }
+        extend(mut para, if bullet > 0 { t.view_of()[bullet..] } else { t.view_of() })
+        para_size = lines[i].size
+        i += 1
+    }
+    flush(mut para, mut out, prefix, true)
+}

@@ -11,7 +11,7 @@ import deployment
 
 OUT = Path('.build')
 PREVIEW = OUT / 'preview'
-PACKS = ('base', 'blood', 'python', 'node', 'bash', 'browser')
+PACKS = ('base', 'blood', 'python', 'node', 'bash', 'browser', 'pdf')
 
 
 def digest(path):

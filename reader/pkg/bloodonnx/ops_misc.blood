@@ -1,0 +1,673 @@
+namespace bloodonnx
+
+// ---------------------------------------------------------------------------
+// MatMul (numpy broadcasting, matrix rows vectorised across N)
+// ---------------------------------------------------------------------------
+
+fn matmul_block(a: [f32], abase: u64, b: [f32], bbase: u64, mut y: [f32], ybase: u64, m: u64, k: u64, n: u64) {
+    let row = 0u64
+    while row < m {
+        let rows = min64(4u64, m - row)
+        if rows == 4u64 {
+            let y0 = ybase + row * n
+            let y1 = y0 + n
+            let y2 = y1 + n
+            let y3 = y2 + n
+            let j = 0u64
+            while n - j >= 8u64 { let z = std.simd.f32x8.splat(0.0f32); std.simd.f32x8.store_slice(z, mut y, y0 + j); std.simd.f32x8.store_slice(z, mut y, y1 + j); std.simd.f32x8.store_slice(z, mut y, y2 + j); std.simd.f32x8.store_slice(z, mut y, y3 + j); j += 8u64 }
+            while j < n { y[y0 + j] = 0.0f32; y[y1 + j] = 0.0f32; y[y2 + j] = 0.0f32; y[y3 + j] = 0.0f32; j += 1u64 }
+            let kk = 0u64
+            while kk < k {
+                let a0 = a[abase + row * k + kk]
+                let a1 = a[abase + (row + 1u64) * k + kk]
+                let a2 = a[abase + (row + 2u64) * k + kk]
+                let a3 = a[abase + (row + 3u64) * k + kk]
+                let s0 = std.simd.f32x8.splat(a0)
+                let s1 = std.simd.f32x8.splat(a1)
+                let s2 = std.simd.f32x8.splat(a2)
+                let s3 = std.simd.f32x8.splat(a3)
+                let brow = bbase + kk * n
+                let j2 = 0u64
+                while n - j2 >= 8u64 {
+                    let bv = std.simd.f32x8.load_slice(b, brow + j2)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, y0 + j2) + bv * s0, mut y, y0 + j2)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, y1 + j2) + bv * s1, mut y, y1 + j2)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, y2 + j2) + bv * s2, mut y, y2 + j2)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, y3 + j2) + bv * s3, mut y, y3 + j2)
+                    j2 += 8u64
+                }
+                while j2 < n {
+                    let bv = b[brow + j2]
+                    y[y0 + j2] += bv * a0
+                    y[y1 + j2] += bv * a1
+                    y[y2 + j2] += bv * a2
+                    y[y3 + j2] += bv * a3
+                    j2 += 1u64
+                }
+                kk += 1u64
+            }
+        } else {
+            let r = row
+            while r < row + rows {
+                let yr = ybase + r * n
+                let j = 0u64
+                while j < n { y[yr + j] = 0.0f32; j += 1u64 }
+                let kk = 0u64
+                while kk < k {
+                    let av = a[abase + r * k + kk]
+                    let sv = std.simd.f32x8.splat(av)
+                    let brow = bbase + kk * n
+                    let j2 = 0u64
+                    while n - j2 >= 8u64 {
+                        let bv = std.simd.f32x8.load_slice(b, brow + j2)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, yr + j2) + bv * sv, mut y, yr + j2)
+                        j2 += 8u64
+                    }
+                    while j2 < n { y[yr + j2] += b[brow + j2] * av; j2 += 1u64 }
+                    kk += 1u64
+                }
+                r += 1u64
+            }
+        }
+        row += rows
+    }
+}
+
+pub fn matmul_f32(a: Tensor, b: Tensor) -> Tensor fails { RunError } {
+    if !(a.dtype is .F32) || !(b.dtype is .F32) { fail rerr("MatMul expects float32 tensors") }
+    if a.shape.len() < 2u64 || b.shape.len() < 2u64 { fail rerr("MatMul requires rank >= 2") }
+    let ra = a.shape.len()
+    let rb = b.shape.len()
+    let batch_rank = max64(ra, rb) - 2u64
+    let rank = batch_rank + 2u64
+    let ash: Vec<u64> = Vec.filled(rank, 1u64)
+    let bsh: Vec<u64> = Vec.filled(rank, 1u64)
+    let ai = 0u64
+    while ai < ra { ash[batch_rank + 2u64 - ra + ai] = a.shape[ai]; ai += 1u64 }
+    let bi = 0u64
+    while bi < rb { bsh[batch_rank + 2u64 - rb + bi] = b.shape[bi]; bi += 1u64 }
+    let m = ash[rank - 2u64]
+    let k = ash[rank - 1u64]
+    let kb = bsh[rank - 2u64]
+    let n = bsh[rank - 1u64]
+    if k != kb { fail rerr("MatMul inner dimensions differ: $k and $kb") }
+    let batch: Vec<u64> = Vec.with_capacity(batch_rank)
+    let ax = 0u64
+    while ax < batch_rank {
+        if ash[ax] == bsh[ax] { batch.push(ash[ax]) }
+        else if ash[ax] == 1u64 { batch.push(bsh[ax]) }
+        else if bsh[ax] == 1u64 { batch.push(ash[ax]) }
+        else { fail rerr("MatMul batch dimensions are not broadcastable") }
+        ax += 1u64
+    }
+    let out_shape: Vec<u64> = Vec.with_capacity(rank)
+    for d in batch { out_shape.push(d) }
+    out_shape.push(m)
+    out_shape.push(n)
+    let out = zeros_f32(out_shape.clone())
+    let astr = strides_of(ash.view_of())
+    let bstr = strides_of(bsh.view_of())
+    let av = a.f.view_of()
+    let bv = b.f.view_of()
+    let yv = out.f.view_of_mut()
+    let batches = numel(batch.view_of())
+    let batch_strides_a: Vec<u64> = Vec.filled(batch_rank, 0u64)
+    let batch_strides_b: Vec<u64> = Vec.filled(batch_rank, 0u64)
+    let q = 0u64
+    while q < batch_rank {
+        if ash[q] != 1u64 { batch_strides_a[q] = astr[q] }
+        if bsh[q] != 1u64 { batch_strides_b[q] = bstr[q] }
+        q += 1u64
+    }
+    let bl = 0u64
+    while bl < batches {
+        let aoff = linear_offset(bl, batch.view_of(), batch_strides_a.view_of())
+        let boff = linear_offset(bl, batch.view_of(), batch_strides_b.view_of())
+        matmul_block(av, aoff, bv, boff, mut yv, bl * m * n, m, k, n)
+        bl += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Transpose
+// ---------------------------------------------------------------------------
+
+pub fn transpose_f32(x: Tensor, perm: Vec<u64>) -> Tensor fails { RunError } {
+    if !(x.dtype is .F32) { fail rerr("Transpose expects float32") }
+    let r = x.shape.len()
+    if perm.len() != r { fail rerr("Transpose perm rank mismatch") }
+    let out_shape: Vec<u64> = Vec.with_capacity(r)
+    let istr = strides_of(x.shape.view_of())
+    let pstr: Vec<u64> = Vec.with_capacity(r)
+    let i = 0u64
+    while i < r {
+        if perm[i] >= r { fail rerr("Transpose perm index out of range") }
+        out_shape.push(x.shape[perm[i]])
+        pstr.push(istr[perm[i]])
+        i += 1u64
+    }
+    let n = numel(out_shape.view_of())
+    let out = zeros_f32(out_shape.clone())
+    let ov = x.f.view_of()
+    let yv = out.f.view_of_mut()
+    let linear = 0u64
+    while linear < n {
+        let off = linear_offset(linear, out_shape.view_of(), pstr.view_of())
+        yv[linear] = ov[off]
+        linear += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Reshape / Shape / Squeeze / Unsqueeze
+// ---------------------------------------------------------------------------
+
+pub fn reshape_tensor(x: Tensor, target: Vec<i64>, allowzero: bool) -> Tensor fails { RunError } {
+    let rank = x.shape.len()
+    let dims: Vec<i64> = Vec.with_capacity(target.len())
+    let infer_at = -1i64
+    for v in target {
+        if v == 0i64 && !allowzero {
+            if dims.len() >= rank { fail rerr("Reshape zero references a missing input dimension") }
+            dims.push(x.shape[dims.len()].to_i64())
+        } else {
+            if v == -1i64 {
+                if infer_at >= 0i64 { fail rerr("Reshape has more than one -1") }
+                infer_at = dims.len().to_i64()
+            }
+            dims.push(v)
+        }
+    }
+    let known = 1u64
+    let out_shape: Vec<u64> = Vec.with_capacity(dims.len())
+    let oi = 0u64
+    while oi < dims.len() {
+        let d = dims[oi]
+        if d == -1i64 { out_shape.push(1u64) } else if d < 0i64 { fail rerr("Reshape has a negative dimension") } else { out_shape.push(d.to_u64()); known *= d.to_u64() }
+        oi += 1u64
+    }
+    let total = x.numel_of()
+    if infer_at >= 0i64 {
+        if known == 0u64 || total % known != 0u64 { fail rerr("Reshape cannot infer dimension") }
+        out_shape[infer_at.to_u64()] = total / known
+    } else if known != total {
+        fail rerr("Reshape element count mismatch: $known vs $total")
+    }
+    if x.dtype is .F32 {
+        let out = zeros_f32(out_shape)
+        let n = out.f.len()
+        let xv = x.f.view_of()
+        let yv = out.f.view_of_mut()
+        let j = 0u64
+        while j < n { yv[j] = xv[j]; j += 1u64 }
+        out
+    } else {
+        let out = zeros_i64(out_shape)
+        let n = out.i.len()
+        let xv = x.i.view_of()
+        let yv = out.i.view_of_mut()
+        let j = 0u64
+        while j < n { yv[j] = xv[j]; j += 1u64 }
+        out
+    }
+}
+
+pub fn shape_of_tensor(x: Tensor) -> Tensor {
+    let data: Vec<i64> = Vec.with_capacity(x.shape.len())
+    for d in x.shape { data.push(d.to_i64()) }
+    tensor_i64([x.shape.len()], data)
+}
+
+fn copy_data_same(x: Tensor, move new_shape: Vec<u64>) -> Tensor {
+    if x.dtype is .F32 {
+        let out = zeros_f32(new_shape)
+        let n = out.f.len()
+        let xv = x.f.view_of()
+        let yv = out.f.view_of_mut()
+        let j = 0u64
+        while j < n { yv[j] = xv[j]; j += 1u64 }
+        out
+    } else {
+        let out = zeros_i64(new_shape)
+        let n = out.i.len()
+        let xv = x.i.view_of()
+        let yv = out.i.view_of_mut()
+        let j = 0u64
+        while j < n { yv[j] = xv[j]; j += 1u64 }
+        out
+    }
+}
+
+pub fn squeeze_tensor(x: Tensor, axes: Vec<i64>) -> Tensor fails { RunError } {
+    let r = x.shape.len()
+    let remove: Vec<bool> = Vec.filled(r, false)
+    if axes.len() == 0u64 {
+        let i = 0u64
+        while i < r {
+            if x.shape[i] == 1u64 { remove[i] = true }
+            i += 1u64
+        }
+    } else {
+        for a in axes {
+            let ax = if a < 0i64 { a + r.to_i64() } else { a }
+            if ax < 0i64 || ax >= r.to_i64() { fail rerr("Squeeze axis out of range") }
+            if x.shape[ax.to_u64()] != 1u64 { fail rerr("Squeeze axis is not size 1") }
+            remove[ax.to_u64()] = true
+        }
+    }
+    let out_shape: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < r {
+        if !remove[i] { out_shape.push(x.shape[i]) }
+        i += 1u64
+    }
+    copy_data_same(x, out_shape)
+}
+
+pub fn unsqueeze_tensor(x: Tensor, axes: Vec<i64>) -> Tensor fails { RunError } {
+    let r = x.shape.len()
+    let out_r = r + axes.len()
+    let inserted: Vec<bool> = Vec.filled(out_r, false)
+    for a in axes {
+        let ax = if a < 0i64 { a + out_r.to_i64() } else { a }
+        if ax < 0i64 || ax >= out_r.to_i64() { fail rerr("Unsqueeze axis out of range") }
+        inserted[ax.to_u64()] = true
+    }
+    let out_shape: Vec<u64> = Vec.with_capacity(out_r)
+    let src = 0u64
+    let i = 0u64
+    while i < out_r {
+        if inserted[i] { out_shape.push(1u64) }
+        else {
+            if src >= r { fail rerr("Unsqueeze produced too many axes") }
+            out_shape.push(x.shape[src])
+            src += 1u64
+        }
+        i += 1u64
+    }
+    copy_data_same(x, out_shape)
+}
+
+// ---------------------------------------------------------------------------
+// Slice
+// ---------------------------------------------------------------------------
+
+fn slice_axis_bounds(start_in: i64, end_in: i64, dim: i64, step: i64) -> (i64, i64, u64) fails { RunError } {
+    if step <= 0i64 { fail rerr("Slice only supports positive steps") }
+    let mut_start = start_in
+    let mut_end = end_in
+    if mut_start < 0i64 { mut_start += dim }
+    if mut_end < 0i64 { mut_end += dim }
+    if mut_start < 0i64 { mut_start = 0i64 }
+    if mut_start > dim { mut_start = dim }
+    if mut_end < 0i64 { mut_end = 0i64 }
+    if mut_end > dim { mut_end = dim }
+    let len = if mut_end <= mut_start { 0u64 } else { ((mut_end - mut_start + step - 1i64) / step).to_u64() }
+    (mut_start, mut_end, len)
+}
+
+pub fn slice_tensor(x: Tensor, starts: Vec<i64>, ends: Vec<i64>, axes_in: Vec<i64>, steps_in: Vec<i64>) -> Tensor fails { RunError } {
+    let r = x.shape.len()
+    let starts_a: Vec<i64> = Vec.filled(r, 0i64)
+    let steps_a: Vec<i64> = Vec.filled(r, 1i64)
+    let dims: Vec<u64> = Vec.with_capacity(r)
+    for d in x.shape { dims.push(d) }
+    let n_axes = if axes_in.len() > 0u64 { axes_in.len() } else { starts.len() }
+    if ends.len() < n_axes { fail rerr("Slice ends shorter than starts") }
+    let i = 0u64
+    while i < n_axes {
+        let a = if axes_in.len() > 0u64 { axes_in[i] } else { i.to_i64() }
+        let ax = if a < 0i64 { a + r.to_i64() } else { a }
+        if ax < 0i64 || ax >= r.to_i64() { fail rerr("Slice axis out of range") }
+        let step = if i < steps_in.len() { steps_in[i] } else { 1i64 }
+        let (st, _en, len) = slice_axis_bounds(starts[i], ends[i], x.shape[ax.to_u64()].to_i64(), step)?
+        starts_a[ax.to_u64()] = st
+        steps_a[ax.to_u64()] = step
+        dims[ax.to_u64()] = len
+        i += 1u64
+    }
+    let out_shape: Vec<u64> = Vec.with_capacity(r)
+    for d in dims { out_shape.push(d) }
+    let istr = strides_of(x.shape.view_of())
+    let n = numel(out_shape.view_of())
+    if x.dtype is .F32 {
+        let out = zeros_f32(out_shape.clone())
+        let xv = x.f.view_of()
+        let yv = out.f.view_of_mut()
+        let linear = 0u64
+        while linear < n {
+            let rem = linear
+            let off = 0u64
+            let ax = r
+            while ax > 0u64 {
+                ax -= 1u64
+                let c = rem % out_shape[ax]
+                rem /= out_shape[ax]
+                let ic = (starts_a[ax] + c.to_i64() * steps_a[ax]).to_u64()
+                off += ic * istr[ax]
+            }
+            yv[linear] = xv[off]
+            linear += 1u64
+        }
+        out
+    } else {
+        let out = zeros_i64(out_shape.clone())
+        let xv = x.i.view_of()
+        let yv = out.i.view_of_mut()
+        let linear = 0u64
+        while linear < n {
+            let rem = linear
+            let off = 0u64
+            let ax = r
+            while ax > 0u64 {
+                ax -= 1u64
+                let c = rem % out_shape[ax]
+                rem /= out_shape[ax]
+                let ic = (starts_a[ax] + c.to_i64() * steps_a[ax]).to_u64()
+                off += ic * istr[ax]
+            }
+            yv[linear] = xv[off]
+            linear += 1u64
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Softmax
+// ---------------------------------------------------------------------------
+
+pub fn softmax_f32(x: Tensor, axis: i64) -> Tensor fails { RunError } {
+    if !(x.dtype is .F32) { fail rerr("Softmax expects float32") }
+    let r = x.shape.len()
+    let ax = if axis < 0i64 { axis + r.to_i64() } else { axis }
+    if ax < 0i64 || ax >= r.to_i64() { fail rerr("Softmax axis out of range") }
+    let a = ax.to_u64()
+    let outer = product_prefix(x.shape.view_of(), a)
+    let dim = x.shape[a]
+    let inner = product_suffix(x.shape.view_of(), a)
+    let out = zeros_f32(x.shape.clone())
+    let xv = x.f.view_of()
+    let yv = out.f.view_of_mut()
+    let o = 0u64
+    while o < outer {
+        let ii = 0u64
+        while ii < inner {
+            let base = o * dim * inner + ii
+            let mx = xv[base]
+            let j = 1u64
+            while j < dim {
+                let v = xv[base + j * inner]
+                if v > mx { mx = v }
+                j += 1u64
+            }
+            let total = 0.0f32
+            let j2 = 0u64
+            while j2 < dim {
+                let e = std.f32.exp(xv[base + j2 * inner] - mx)
+                yv[base + j2 * inner] = e
+                total += e
+                j2 += 1u64
+            }
+            let inv = 1.0f32 / total
+            let j3 = 0u64
+            while j3 < dim {
+                yv[base + j3 * inner] *= inv
+                j3 += 1u64
+            }
+            ii += 1u64
+        }
+        o += 1u64
+    }
+    out
+}
+
+fn product_prefix(shape: [u64], end: u64) -> u64 {
+    let p = 1u64
+    let i = 0u64
+    while i < end { p *= shape[i]; i += 1u64 }
+    p
+}
+
+fn product_suffix(shape: [u64], start: u64) -> u64 {
+    let p = 1u64
+    let i = start + 1u64
+    while i < shape.len() { p *= shape[i]; i += 1u64 }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// ReduceMean
+// ---------------------------------------------------------------------------
+
+pub fn reduce_mean_f32(x: Tensor, axes_in: Vec<i64>, keepdims: bool) -> Tensor fails { RunError } {
+    if !(x.dtype is .F32) { fail rerr("ReduceMean expects float32") }
+    let r = x.shape.len()
+    let reduce: Vec<bool> = Vec.filled(r, false)
+    if axes_in.len() == 0u64 {
+        let i = 0u64
+        while i < r { reduce[i] = true; i += 1u64 }
+    } else {
+        for a in axes_in {
+            let ax = if a < 0i64 { a + r.to_i64() } else { a }
+            if ax < 0i64 || ax >= r.to_i64() { fail rerr("ReduceMean axis out of range") }
+            reduce[ax.to_u64()] = true
+        }
+    }
+    let out_shape: Vec<u64> = Vec.new()
+    let divisor = 1u64
+    let ax2 = 0u64
+    while ax2 < r {
+        if reduce[ax2] {
+            divisor *= x.shape[ax2]
+            if keepdims { out_shape.push(1u64) }
+        } else { out_shape.push(x.shape[ax2]) }
+        ax2 += 1u64
+    }
+    let out_axis: Vec<i64> = Vec.filled(r, -1i64)
+    let ocount = 0u64
+    let ax0 = 0u64
+    while ax0 < r {
+        if !reduce[ax0] { out_axis[ax0] = ocount.to_i64(); ocount += 1u64 }
+        ax0 += 1u64
+    }
+    let on = numel(out_shape.view_of())
+    let out = zeros_f32(out_shape.clone())
+    let ostr = strides_of(out_shape.view_of())
+    let xv = x.f.view_of()
+    let yv = out.f.view_of_mut()
+    let n = x.numel_of()
+    let linear = 0u64
+    while linear < n {
+        let rem = linear
+        let off = 0u64
+        let ax3 = r
+        while ax3 > 0u64 {
+            ax3 -= 1u64
+            let c = rem % x.shape[ax3]
+            rem /= x.shape[ax3]
+            if !reduce[ax3] {
+                let oa = out_axis[ax3].to_u64()
+                off += c * ostr[oa]
+            }
+        }
+        yv[off] += xv[linear]
+        linear += 1u64
+    }
+    let inv = 1.0f32 / divisor.to_f32()
+    let j = 0u64
+    while j < on { yv[j] *= inv; j += 1u64 }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Resize (nearest, asymmetric, floor)
+// ---------------------------------------------------------------------------
+
+pub fn resize_nearest_f32(x: Tensor, scales: [f32]) -> Tensor fails { RunError } {
+    if !(x.dtype is .F32) { fail rerr("Resize expects float32") }
+    let r = x.shape.len()
+    if scales.len() != r { fail rerr("Resize scales rank mismatch") }
+    // Fast path: NCHW nearest upsample with whole-number spatial scales.
+    if r == 4u64 && scales[0u64] == 1.0f32 && scales[1u64] == 1.0f32 && scales[2u64] >= 1.0f32 && scales[3u64] >= 1.0f32 {
+        let shf = scales[2u64].to_f64()
+        let swf = scales[3u64].to_f64()
+        let sh = std.f64.floor(shf + 0.5f64).to_u64()
+        let sw = std.f64.floor(swf + 0.5f64).to_u64()
+        let oh = x.shape[2u64] * sh
+        let ow = x.shape[3u64] * sw
+        if (shf - sh.to_f64()).abs() < 0.0001f64 && (swf - sw.to_f64()).abs() < 0.0001f64 && sh >= 1u64 && sw >= 1u64 {
+            let hn = x.shape[0u64] * x.shape[1u64]
+            let hh = x.shape[2u64]
+            let ww = x.shape[3u64]
+            let out = zeros_f32([x.shape[0u64], x.shape[1u64], oh, ow])
+            let xv = x.f.view_of()
+            let yv = out.f.view_of_mut()
+            let plane = 0u64
+            while plane < hn {
+                let src_plane = plane * hh * ww
+                let dst_plane = plane * oh * ow
+                let iy = 0u64
+                while iy < hh {
+                    let src = src_plane + iy * ww
+                    let dy = 0u64
+                    while dy < sh {
+                        let dst = dst_plane + (iy * sh + dy) * ow
+                        if sw == 1u64 {
+                            let j = 0u64
+                            while j < ww { yv[dst + j] = xv[src + j]; j += 1u64 }
+                        } else if sw == 2u64 {
+                            let j = 0u64
+                            while j < ww {
+                                let v = xv[src + j]
+                                yv[dst + j * 2u64] = v
+                                yv[dst + j * 2u64 + 1u64] = v
+                                j += 1u64
+                            }
+                        } else {
+                            let j = 0u64
+                            while j < ww {
+                                let v = xv[src + j]
+                                let k = 0u64
+                                while k < sw { yv[dst + j * sw + k] = v; k += 1u64 }
+                                j += 1u64
+                            }
+                        }
+                        dy += 1u64
+                    }
+                    iy += 1u64
+                }
+                plane += 1u64
+            }
+            return out
+        }
+    }
+    let out_shape: Vec<u64> = Vec.with_capacity(r)
+    let i = 0u64
+    while i < r {
+        let s = scales[i].to_f64()
+        if s <= 0.0f64 { fail rerr("Resize scale must be positive") }
+        out_shape.push(std.f64.floor(x.shape[i].to_f64() * s).to_u64())
+        i += 1u64
+    }
+    let n = numel(out_shape.view_of())
+    let out = zeros_f32(out_shape.clone())
+    let xv = x.f.view_of()
+    let yv = out.f.view_of_mut()
+    let istr = strides_of(x.shape.view_of())
+    let linear = 0u64
+    while linear < n {
+        let rem = linear
+        let off = 0u64
+        let ax = r
+        while ax > 0u64 {
+            ax -= 1u64
+            let c = rem % out_shape[ax]
+            rem /= out_shape[ax]
+            let s = scales[ax].to_f64()
+            let sc = std.f64.floor(c.to_f64() / s).to_i64()
+            let sic = if sc < 0i64 { 0i64 } else if sc >= x.shape[ax].to_i64() { x.shape[ax].to_i64() - 1i64 } else { sc }
+            off += sic.to_u64() * istr[ax]
+        }
+        yv[linear] = xv[off]
+        linear += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Concat (works on both float32 and int64; reads inputs from values map)
+// ---------------------------------------------------------------------------
+
+pub fn concat_node(node: Node, values: Values) -> Tensor fails { RunError } {
+    if node.inputs.len() == 0u64 { fail rerr("Concat needs at least one input") }
+    let first = get_any(values, node.inputs[0])?
+    let r = first.shape.len()
+    let mut_axis = node.int_attr("axis", 0i64)
+    let ax = if mut_axis < 0i64 { mut_axis + r.to_i64() } else { mut_axis }
+    if ax < 0i64 || ax >= r.to_i64() { fail rerr("Concat axis out of range") }
+    let axis = ax.to_u64()
+    let out_shape: Vec<u64> = first.shape.clone()
+    let mut_total = 0u64
+    let i = 0u64
+    while i < node.inputs.len() {
+        let t = get_any(values, node.inputs[i])?
+        if t.shape.len() != r || t.dtype != first.dtype { fail rerr("Concat inputs differ in rank or dtype") }
+        let k = 0u64
+        while k < r {
+            if k != axis && t.shape[k] != first.shape[k] { fail rerr("Concat input shape mismatch") }
+            k += 1u64
+        }
+        mut_total += t.shape[axis]
+        i += 1u64
+    }
+    out_shape[axis] = mut_total
+    let outer = product_prefix(out_shape.view_of(), axis)
+    let inner = product_suffix(out_shape.view_of(), axis)
+    if first.dtype is .F32 {
+        let out = zeros_f32(out_shape.clone())
+        let yv = out.f.view_of_mut()
+        let axis_off = 0u64
+        let i2 = 0u64
+        while i2 < node.inputs.len() {
+            let t = get_any(values, node.inputs[i2])?
+            let tv = t.f.view_of()
+            let al = t.shape[axis]
+            let chunk = al * inner
+            let o = 0u64
+            while o < outer {
+                let src = o * chunk
+                let dst = (o * mut_total + axis_off) * inner
+                let j = 0u64
+                while j < chunk { yv[dst + j] = tv[src + j]; j += 1u64 }
+                o += 1u64
+            }
+            axis_off += al
+            i2 += 1u64
+        }
+        return out
+    }
+    let out = zeros_i64(out_shape.clone())
+    let yv = out.i.view_of_mut()
+    let axis_off = 0u64
+    let i3 = 0u64
+    while i3 < node.inputs.len() {
+        let t = get_any(values, node.inputs[i3])?
+        let tv = t.i.view_of()
+        let al = t.shape[axis]
+        let chunk = al * inner
+        let o = 0u64
+        while o < outer {
+            let src = o * chunk
+            let dst = (o * mut_total + axis_off) * inner
+            let j = 0u64
+            while j < chunk { yv[dst + j] = tv[src + j]; j += 1u64 }
+            o += 1u64
+        }
+        axis_off += al
+        i3 += 1u64
+    }
+    out
+}

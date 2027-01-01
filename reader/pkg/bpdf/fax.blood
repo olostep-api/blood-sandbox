@@ -1,0 +1,149 @@
+/// Fax pictures (CCITT Group 3 and 4), which scanners use for black and white pages.
+namespace bpdf
+
+// Each entry: run length * 2^20 + code * 2^4 + number of bits.
+const WHITE_RUNS: [u32; 104] = [
+    856, 1048694, 2097268, 3145860, 4194484, 5243076, 6291684, 7340276, 8388917, 9437509,
+    10485877, 11534469, 12583046, 13631542, 14680902, 15729494, 16777894, 17826486, 18874999, 19923143,
+    20971655, 22020471, 23068727, 24117319, 25166471, 26215095, 27263287, 28312135, 29360519, 30408744,
+    31457336, 32506280, 33554872, 34603304, 35651896, 36700488, 37749080, 38797672, 39846264, 40895112,
+    41943704, 42992296, 44040888, 45089480, 46138072, 47185992, 48234584, 49283240, 50331832, 51381544,
+    52430136, 53478728, 54527320, 55575112, 56623704, 57673096, 58721688, 59770280, 60818872, 61867176,
+    62915768, 63963944, 65012536, 66061128, 67109301, 134218021, 201326966, 268436343, 335545192, 402654072,
+    469763656, 536872536, 603981448, 671090296, 738200777, 805309657, 872418601, 939527481, 1006636361, 1073745241,
+    1140854121, 1207963001, 1275071881, 1342180761, 1409289641, 1476398521, 1543506313, 1610615193, 1677724073, 1744830854,
+    1811941817, 1879048331, 1946157259, 2013266139, 2080375084, 2147483964, 2214592844, 2281701724, 2348810604, 2415919484,
+    2483028428, 2550137308, 2617246188, 2684355068,
+]
+const BLACK_RUNS: [u32; 104] = [
+    890, 1048611, 2097202, 3145762, 4194355, 5242932, 6291492, 7340085, 8388694, 9437254,
+    10485831, 11534423, 12583031, 13631560, 14680184, 15729033, 16777594, 17826186, 18874506, 19924603,
+    20973195, 22021835, 23069563, 24117899, 25166203, 26214795, 27266220, 28314812, 29363404, 30411996,
+    31458956, 32507548, 33556140, 34604732, 35654956, 36703548, 37752140, 38800732, 39849324, 40897916,
+    41944780, 42993372, 44043692, 45092284, 46138700, 47187292, 48235884, 49284476, 50333260, 51381852,
+    52430124, 53478716, 54526540, 55575420, 56624012, 57672316, 58720908, 59770252, 60818844, 61866684,
+    62915276, 63964588, 65013356, 66061948, 67109114, 134220940, 201329820, 268436924, 335545148, 402654028,
+    469762908, 536872653, 603981533, 671089837, 738198717, 805307597, 872416477, 939525933, 1006634813, 1073743693,
+    1140852573, 1207961453, 1275070333, 1342178605, 1409287485, 1476396365, 1543505245, 1610614189, 1677723069, 1744832077,
+    1811940957, 1879048331, 1946157259, 2013266139, 2080375084, 2147483964, 2214592844, 2281701724, 2348810604, 2415919484,
+    2483028428, 2550137308, 2617246188, 2684355068,
+]
+
+/// A place in the data, in bits.
+struct Bits { at: u64, end: u64 }
+
+/// The next 13 bits, zeros past the end.
+priv fn peek(d: [u8], b: Bits) -> u32 {
+    let i = b.at / 8
+    let v: u32 = 0
+    for k in 0..3 { v = (v << 8) | (if i + k < d.len() { d[i + k].to_u32() } else { 0 }) }
+    (v >> (11 - (b.at % 8).to_u32())) & 0x1FFF
+}
+
+/// Every 13-bit beginning with the run it stands for, as in the tables. 0: no code.
+priv fn spread(codes: [u32]) -> Vec<u32> {
+    let t: Vec<u32> = Vec.filled(8192, 0)
+    for c in codes {
+        let len = c & 15
+        let first = ((c >> 4) & 0xFFFF) << (13 - len)
+        for k in 0..(1u32 << (13 - len)) { t[(first + k).to_u64()] = ((c >> 20) << 4) | len }
+    }
+    t
+}
+
+/// A whole run of one colour. None at a code that doesn't exist.
+priv fn run_length(d: [u8], mut b: Bits, table: Vec<u32>) -> Option<u64> {
+    let sum: u64 = 0
+    loop () {
+        let v = table[peek(d, b).to_u64()]
+        if v == 0 || b.at >= b.end { return .None }
+        b.at += (v & 15).to_u64()
+        let n = (v >> 4).to_u64()
+        sum += n
+        if n < 64 { return .Some(sum) }
+        continue()
+    }
+}
+
+/// The first change in `line` right of `a` to the colour other than `black`, or the width.
+priv fn next_change(line: Vec<u64>, a: u64, start: bool, black: bool, w: u64) -> (u64, u64) {
+    // Changes at even places turn to black, at odd places to white.
+    let i: u64 = if black { 1 } else { 0 }
+    while i < line.len() && (line[i] < a || (line[i] == a && !start)) { i += 2 }
+    (if i < line.len() { line[i] } else { w }, if i + 1 < line.len() { line[i + 1] } else { w })
+}
+
+/// Reads fax data. `k` below 0: Group 4. 0: Group 3 by rows. Above 0: Group 3 mixed. Black is 0.
+pub fn read_fax(d: [u8], k: f64, w: u64, h: u64, align: bool) -> Gray {
+    if w == 0 || w > MAX_SIDE { return Gray { w, h, px: Vec.filled(w * h, 255) } }
+    read_fax_from(d, mut Bits { at: 0, end: d.len() * 8 }, k, w, h, align)
+}
+
+/// The same from `b` on, which moves to the end of what was read.
+fn read_fax_from(d: [u8], mut b: Bits, k: f64, w: u64, h: u64, align: bool) -> Gray {
+    let g = Gray { w, h, px: Vec.filled(w * h, 255) }
+    let white = spread(WHITE_RUNS)
+    let black_t = spread(BLACK_RUNS)
+    let above: Vec<u64> = []
+    for y in 0..h {
+        if align { b.at = (b.at + 7) / 8 * 8 }
+        let flat = k == 0.0
+        if k >= 0.0 {
+            // Fill bits and the end-of-line code before a row: at least 11 zeros, then 1.
+            let look = b.at
+            while look < b.end && (peek(d, Bits { at: look, end: b.end }) >> 12) == 0 { look += 1 }
+            if look - b.at >= 11 {
+                b.at = look + 1
+                if k > 0.0 { flat = (peek(d, b) >> 12) == 1; b.at += 1 }
+            }
+        }
+        if b.at >= b.end { break }
+        let row: Vec<u64> = []
+        let a: u64 = 0
+        let black = false
+        let good = true
+        if flat {
+            while a < w {
+                let .Some(n) = run_length(d, mut b, if black { black_t } else { white }) else { good = false; break }
+                a = std.num.min(a + n, w)
+                if a < w || !black { row.push(a) }
+                black = !black
+            }
+        } else {
+            let start = true
+            while a < w {
+                let v = peek(d, b)
+                let (b1, b2) = next_change(above, a, start, black, w)
+                if (v >> 12) == 1 { b.at += 1; a = b1; row.push(a); black = !black }
+                else if (v >> 10) == 3 { b.at += 3; a = std.num.min(b1 + 1, w); row.push(a); black = !black }
+                else if (v >> 10) == 2 { b.at += 3; a = if b1 > a { b1 - 1 } else { a }; row.push(a); black = !black }
+                else if (v >> 10) == 1 {
+                    b.at += 3
+                    for _ in 0..2 {
+                        let .Some(n) = run_length(d, mut b, if black { black_t } else { white }) else { good = false; break }
+                        a = std.num.min(a + n, w)
+                        row.push(a)
+                        black = !black
+                    }
+                    if !good { break }
+                }
+                else if (v >> 9) == 1 { b.at += 4; a = b2 }
+                else if (v >> 7) == 3 { b.at += 6; a = std.num.min(b1 + 2, w); row.push(a); black = !black }
+                else if (v >> 7) == 2 { b.at += 6; a = if b1 > a + 1 { b1 - 2 } else { a }; row.push(a); black = !black }
+                else if (v >> 6) == 3 { b.at += 7; a = std.num.min(b1 + 3, w); row.push(a); black = !black }
+                else if (v >> 6) == 2 { b.at += 7; a = if b1 > a + 2 { b1 - 3 } else { a }; row.push(a); black = !black }
+                else { good = false; break }
+                start = false
+            }
+        }
+        let i: u64 = 0
+        while i < row.len() {
+            let to = if i + 1 < row.len() { row[i + 1] } else if good { w } else { row[i] }
+            for x in row[i]..to { g.px[y * w + x] = 0 }
+            i += 2
+        }
+        if !good && k < 0.0 { break }
+        above = move row
+    }
+    g
+}

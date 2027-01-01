@@ -1,0 +1,402 @@
+/// Reads the letters of a scanned line with PaddleOCR's English model, run by `bloodonnx`.
+namespace bpdf
+
+/// The model and the letters it knows, in the order of its outputs.
+pub struct LetterReader { pub model: bloodonnx.CompiledModel, pub letters: Vec<u32> }
+
+/// One letter: where it is in the line picture, from 0 to 1, and how sure the model is.
+@derive(Copy)
+pub struct Seen { pub at: f64, pub ch: u32, pub sure: f32 }
+
+/// The model wants lines 48 pixels high.
+const LINE_H: u64 = 48
+/// Longer lines are read in parts.
+const LONGEST: u64 = 3200
+
+pub fn load_letters(model: [u8], list: [u8]) -> Option<LetterReader> {
+    let m = bloodonnx.parse_model(model) catch { _ => return .None }
+    let letters: Vec<u32> = []
+    let text = std.text.from_utf8(list.to_vec()) catch { _ => return .None }
+    // One letter on each line of the list.
+    for c: u32 in text.chars() { if c != 10 && c != 13 { letters.push(c) } }
+    .Some(LetterReader { model: bloodonnx.compile(m), letters: move letters })
+}
+
+/// The box cut out of the page with a little room around it, made 48 high, as numbers from -1 to 1.
+/// Also gives where the picture starts on the page and how many page pixels one of its pixels covers.
+fn line_picture(g: Gray, b: Box) -> (Vec<f32>, u64, f64, f64) {
+    let h = (b.y1 - b.y0).to_f64()
+    let room = h * 0.12 + 1.0
+    let x0 = b.x0.to_f64() - room * 2.0
+    let y0 = b.y0.to_f64() - room
+    let step = (h + room * 2.0) / LINE_H.to_f64()
+    let w = std.num.clamp((((b.x1 - b.x0).to_f64() + room * 4.0) / step).to_u64() + 1, 16, LONGEST)
+    // Each point is the mean of a few page pixels, so that shrinking doesn't lose thin strokes.
+    let n = std.num.clamp((step + 0.99).to_u64(), 1, 6)
+    let one: Vec<f32> = Vec.with_capacity(w * LINE_H)
+    for y in 0..LINE_H {
+        for x in 0..w {
+            let sum: f64 = 0.0
+            for j in 0..n {
+                let py = y0 + (y.to_f64() + (j.to_f64() + 0.5) / n.to_f64()) * step - 0.5
+                for i in 0..n { sum += grey_at(g, x0 + (x.to_f64() + (i.to_f64() + 0.5) / n.to_f64()) * step - 0.5, py) }
+            }
+            one.push((sum / (n * n).to_f64() / 127.5 - 1.0).to_f32())
+        }
+    }
+    (move one, w, x0, step)
+}
+
+/// The grey between pixels; white outside the page.
+fn grey_at(g: Gray, x: f64, y: f64) -> f64 {
+    if x < 0.0 || y < 0.0 || x >= g.w.to_f64() - 1.0 || y >= g.h.to_f64() - 1.0 { return 255.0 }
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let fx = x - ix.to_f64()
+    let fy = y - iy.to_f64()
+    let i = iy * g.w + ix
+    let a = g.px[i].to_f64() * (1.0 - fx) + g.px[i + 1].to_f64() * fx
+    let b = g.px[i + g.w].to_f64() * (1.0 - fx) + g.px[i + g.w + 1].to_f64() * fx
+    a * (1.0 - fy) + b * fy
+}
+
+/// The letters of one picture, 48 high and `w` wide.
+pub fn read_letters(r: LetterReader, picture: Vec<f32>, w: u64) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    // The model takes colour, so the grey is given three times.
+    let three: Vec<f32> = Vec.with_capacity(picture.len() * 3)
+    for _ in 0..3 { for v in picture { three.push(v) } }
+    let input: Map<str, bloodonnx.Tensor> = Map.new()
+    input.insert(r.model.inputs[0].clone(), bloodonnx.tensor_f32([1, 3, LINE_H, w], move three))
+    let res = bloodonnx.run(r.model, mut input) catch { _ => return out }
+    let .Some(t) = res.get_view(r.model.outputs[0]) else { return out }
+    if t.shape.len() != 3 || t.shape[2] != r.letters.len() + 2 { return out }
+    let steps = t.shape[1]
+    let kinds = t.shape[2]
+    let last: u64 = 0
+    let from: u64 = 0
+    for s in 0..steps {
+        let best: u64 = 0
+        let top = t.f[s * kinds]
+        for k in 1..kinds { if t.f[s * kinds + k] > top { top = t.f[s * kinds + k]; best = k } }
+        if best != 0 && best != last {
+            from = s
+            // Output 0 means nothing here, and the one after the list is a space.
+            out.push(Seen { at: (s.to_f64() + 0.5) / steps.to_f64(), ch: if best <= r.letters.len() { r.letters[best - 1] } else { 32 }, sure: top })
+        } else if best != 0 && out.len() > 0 {
+            let n = out.len() - 1
+            out[n].at = ((from + s).to_f64() / 2.0 + 0.5) / steps.to_f64()
+            if top > out[n].sure { out[n].sure = top }
+        }
+        last = best
+    }
+    out
+}
+
+/// A line's letters with their places on the page, in page pixels.
+pub struct ReadLine { pub b: Box, pub at: Vec<f64>, pub ch: Vec<u32>, pub sure: f32 }
+
+pub fn read_line(r: LetterReader, g: Gray, b: Box) -> ReadLine {
+    let (picture, w, x0, step) = line_picture(g, b)
+    let seen = read_letters(r, picture, w)
+    let res = ReadLine { b, at: [], ch: [], sure: 0.0 }
+    let sum: f32 = 0.0
+    for s in seen {
+        res.at.push(x0 + s.at * w.to_f64() * step)
+        res.ch.push(s.ch)
+        sum += s.sure
+    }
+    if seen.len() > 0 { res.sure = sum / seen.len().to_f32() }
+    mend(mut res.ch)
+    res
+}
+
+/// Lines the model is less sure of than this are drawings, stamps or specks.
+const SURE: f32 = 0.6
+/// Specks and bits of drawings often look like one or two letters, so those must be clearer.
+const SURE_SHORT: f32 = 0.85
+
+fn is_text(l: ReadLine) -> bool { l.sure >= (if l.ch.len() <= 3 { SURE_SHORT } else { SURE }) }
+
+/// Old typewriters had no 1, and their 0 and o look the same, so the model mixes them up. A group with
+/// digits and no other letters is a number; a 0 between small letters is an o.
+fn mend(mut ch: Vec<u32>) {
+    let from: u64 = 0
+    while from < ch.len() {
+        if !is_alnum(ch[from]) { from += 1; continue }
+        let to = from
+        let digits: u64 = 0
+        let odd: u64 = 0
+        let letters: u64 = 0
+        while to < ch.len() && is_alnum(ch[to]) {
+            let c = ch[to]
+            if c >= 48 && c <= 57 { digits += 1 } else if c == 108 || c == 73 || c == 79 || c == 111 { odd += 1 } else { letters += 1 }
+            to += 1
+        }
+        if letters == 0 && digits > 0 && odd > 0 {
+            for i in from..to { if ch[i] == 108 || ch[i] == 73 { ch[i] = 49 } else if ch[i] == 79 || ch[i] == 111 { ch[i] = 48 } }
+        } else if digits == 1 && letters + odd >= 3 {
+            for i in (from + 1)..to { if i + 1 < to && ch[i] == 48 && is_small(ch[i - 1]) && is_small(ch[i + 1]) { ch[i] = 111 } }
+        }
+        from = to
+    }
+}
+
+fn is_small(c: u32) -> bool { c >= 97 && c <= 122 }
+fn is_alnum(c: u32) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || is_small(c) }
+
+/// Where a picture lies on the page, for text printed in direction `dir`. A place `u` along and `v`
+/// down the picture is at `x + u / scale`, `y - v / scale` in the coordinates of `Glyph`.
+@derive(Copy)
+struct Place { x: f64, y: f64, scale: f64, dir: u8 }
+
+/// The part `b` of a page picture, turned so that text printed in direction `dir` reads left to right.
+fn turned(g: Gray, b: Box, dir: u8) -> Gray {
+    let bw = b.x1 - b.x0
+    let bh = b.y1 - b.y0
+    let (w, h) = if dir == 1 || dir == 3 { (bh, bw) } else { (bw, bh) }
+    let px: Vec<u8> = Vec.with_capacity(w * h)
+    for v in 0..h {
+        for u in 0..w {
+            let (x, y) = if dir == 0 { (b.x0 + u, b.y0 + v) } else if dir == 1 { (b.x0 + v, b.y1 - 1 - u) } else if dir == 2 { (b.x1 - 1 - u, b.y1 - 1 - v) } else { (b.x1 - 1 - v, b.y0 + u) }
+            px.push(g.px[y * g.w + x])
+        }
+    }
+    Gray { w, h, px: move px }
+}
+
+fn place_of(page: PagePicture, b: Box, dir: u8) -> Place {
+    let s = page.scale
+    let x0 = page.left + b.x0.to_f64() / s
+    let x1 = page.left + b.x1.to_f64() / s
+    let y0 = page.top - b.y0.to_f64() / s
+    let y1 = page.top - b.y1.to_f64() / s
+    if dir == 0 { Place { x: x0, y: y0, scale: s, dir } }
+    else if dir == 1 { Place { x: y1, y: 0.0 - x0, scale: s, dir } }
+    else if dir == 2 { Place { x: 0.0 - x1, y: 0.0 - y1, scale: s, dir } }
+    else { Place { x: 0.0 - y0, y: x1, scale: s, dir } }
+}
+
+/// Takes sideways text out of the lines found. Its letters look like a stack of very short lines
+/// that nearly touch.
+fn take_stacks(mut lines: Vec<Box>) -> Vec<Box> {
+    let out: Vec<Box> = []
+    let used: Vec<bool> = Vec.filled(lines.len(), false)
+    for i in 0..lines.len() {
+        if used[i] { continue }
+        let all = lines[i]
+        if all.x1 - all.x0 > (all.y1 - all.y0) * 4 { continue }
+        let members: Vec<u64> = [i]
+        let touching: u64 = 0
+        // Lines come sorted from top to bottom.
+        for j in (i + 1)..lines.len() {
+            let b = lines[j]
+            let w = std.num.max(all.x1 - all.x0, b.x1 - b.x0)
+            if used[j] || b.x1 - b.x0 > (b.y1 - b.y0) * 4 { continue }
+            if b.y0 > all.y1 + w * 3 / 4 { break }
+            let less = std.num.min(all.x1 - all.x0, b.x1 - b.x0)
+            if shared(all.x0, all.x1, b.x0, b.x1) * 10 < less * 7 || w > less * 3 { continue }
+            if b.y0 <= all.y1 + w / 4 { touching += 1 }
+            all = around(all, b)
+            members.push(j)
+        }
+        if members.len() < 5 || touching * 10 < (members.len() - 1) * 6 || all.y1 - all.y0 < (all.x1 - all.x0) * 4 { continue }
+        for m in members { used[m] = true }
+        out.push(all)
+    }
+    let rest: Vec<Box> = []
+    for i in 0..lines.len() { if !used[i] { rest.push(lines[i]) } }
+    lines = move rest
+    out
+}
+
+/// Reads lines side by side on all cores.
+fn read_all(r: LetterReader, g: Gray, lines: Vec<Box>) -> Vec<ReadLine> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(lines, 1) { b => read_line(r, g, b) }
+}
+
+/// Puts the longest lines first; reading a few of them shows which way up the page is.
+fn longest_first(mut lines: Vec<Box>) {
+    lines.sort_by { a, b => if a.x1 - a.x0 > b.x1 - b.x0 { .Less } else if a.x1 - a.x0 < b.x1 - b.x0 { .Greater } else { .Equal } }
+}
+
+const FEW: u64 = 8
+
+fn first_few(lines: Vec<Box>) -> Vec<Box> {
+    let out: Vec<Box> = []
+    for l in lines { if out.len() < FEW { out.push(l) } }
+    out
+}
+
+/// How sure the model is of these lines, from 0 to 1. Lines count by their length on the page, not
+/// by their letters: on a sideways page a stamp in the margin is the only thing that reads well.
+fn how_sure(lines: Vec<ReadLine>) -> f32 {
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    for l in lines { let w = (l.b.x1 - l.b.x0).to_f32(); sum += l.sure * w; n += w }
+    if n > 0.0 { sum / n } else { 0.0 }
+}
+
+/// A scanned page while it is being read.
+struct Scan { found: FoundLines, stacks: Vec<Box>, dir: u8, read: Vec<ReadLine>, asides: Vec<(ReadLine, u64, u8)> }
+
+/// One line to read: `b` on page `page`. For sideways text beside upright text, `aside` is its
+/// place in the page's list and `dir` the way to turn it.
+@derive(Copy)
+struct Job { page: u64, b: Box, aside: u64, dir: u8, long: u64 }
+
+fn start_scan(page: PagePicture) -> Scan {
+    let found = find_text_lines(page.gray, page.scale * 72.0)
+    let stacks = take_stacks(mut found.lines)
+    longest_first(mut found.lines)
+    Scan { found: move found, stacks: move stacks, dir: 0, read: [], asides: [] }
+}
+
+/// Reads the jobs side by side on all cores, the longest first so that no core ends up alone with one.
+fn read_jobs(r: LetterReader, mut scans: Vec<Scan>, mut jobs: Vec<Job>) needs { std.tasks.Tasks } {
+    jobs.sort_by { a, b => if a.long > b.long { .Less } else if a.long < b.long { .Greater } else { .Equal } }
+    let got = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        let g = scans[j.page].found.gray
+        if j.dir == 0 { read_line(r, g, j.b) } else {
+            let part = turned(g, j.b, j.dir)
+            read_line(r, part, Box { x0: 0, y0: 0, x1: part.w, y1: part.h })
+        }
+    }
+    for i in 0..jobs.len() {
+        let j = jobs[i]
+        if j.dir == 0 { scans[j.page].read.push(got[i].clone()) } else { scans[j.page].asides.push((got[i].clone(), j.aside, j.dir)) }
+    }
+}
+
+/// The page may have gone through the scanner sideways or upside down. Tries the other three ways.
+fn find_way_up(r: LetterReader, page: PagePicture, mut s: Scan) needs { std.tasks.Tasks } {
+    let good = how_sure(s.read)
+    if good >= 0.8 || (s.found.lines.len() == 0 && s.stacks.len() == 0) { return }
+    let whole = Box { x0: 0, y0: 0, x1: page.gray.w, y1: page.gray.h }
+    for w in [1u8, 2, 3] {
+        let f = find_text_lines(turned(page.gray, whole, w), page.scale * 72.0)
+        let aside = take_stacks(mut f.lines)
+        longest_first(mut f.lines)
+        let got = read_all(r, f.gray, first_few(f.lines))
+        let how = how_sure(got)
+        if how > good + 0.05 {
+            good = how
+            s = Scan { found: move f, stacks: move aside, dir: w, read: move got, asides: [] }
+        }
+    }
+}
+
+/// The letters and ruled lines of scanned pages, ready for the same layout as printed text. Several
+/// pages at once keep all cores busy to the end.
+pub fn read_scans(r: LetterReader, pages: Vec<PagePicture>) -> Vec<(Vec<Glyph>, Vec<Edge>)> needs { std.tasks.Tasks } {
+    let scans = std.tasks.par_map_dynamic(pages, 1) { p => start_scan(p) }
+    let first: Vec<Job> = []
+    for p in 0..pages.len() { for b in first_few(scans[p].found.lines) { first.push(Job { page: p, b, aside: 0, dir: 0, long: b.x1 - b.x0 }) } }
+    read_jobs(r, mut scans, mut first)
+    for p in 0..pages.len() { find_way_up(r, pages[p], mut scans[p]) }
+    let rest: Vec<Job> = []
+    for p in 0..pages.len() {
+        let s = scans[p]
+        for i in FEW..s.found.lines.len() { let b = s.found.lines[i]; rest.push(Job { page: p, b, aside: 0, dir: 0, long: b.x1 - b.x0 }) }
+        // Sideways text beside upright text, like the stamp in the margin of a paper.
+        if s.dir == 0 { for i in 0..s.stacks.len() { let b = s.stacks[i]; for w in [1u8, 3] { rest.push(Job { page: p, b, aside: i, dir: w, long: b.y1 - b.y0 }) } } }
+    }
+    read_jobs(r, mut scans, mut rest)
+    let out: Vec<(Vec<Glyph>, Vec<Edge>)> = []
+    for p in 0..pages.len() {
+        let glyphs: Vec<Glyph> = []
+        let edges: Vec<Edge> = []
+        place_scan(pages[p], scans[p], mut glyphs, mut edges)
+        out.push((move glyphs, move edges))
+    }
+    out
+}
+
+fn place_scan(page: PagePicture, s: Scan, mut glyphs: Vec<Glyph>, mut edges: Vec<Edge>) {
+    let place = place_of(page, Box { x0: 0, y0: 0, x1: page.gray.w, y1: page.gray.h }, s.dir)
+    let good_lines: Vec<ReadLine> = []
+    for l in s.read { if is_text(l) { good_lines.push(l.clone()) } }
+    let usual = usual_size(good_lines, place.scale)
+    for l in good_lines { place_letters(l, place, usual, mut glyphs) }
+    for i in 0..s.stacks.len() {
+        let most: f32 = SURE
+        let best: Option<(ReadLine, u8)> = .None
+        for w in [1u8, 3] {
+            for a in s.asides { if a.1 == i && a.2 == w && a.0.sure > most { most = a.0.sure; best = .Some((a.0.clone(), w)) } }
+        }
+        if best is .Some(b) { place_letters(b.0, place_of(page, s.stacks[i], b.1), 0.0, mut glyphs) }
+    }
+    for e in s.found.rules {
+        let wide = e.x1 - e.x0 > e.y1 - e.y0
+        let mx = (e.x0 + e.x1).to_f64() / 2.0
+        let my = (e.y0 + e.y1).to_f64() / 2.0
+        let (ax, ay, bx, by) = if wide { (e.x0.to_f64(), my, e.x1.to_f64(), my) } else { (mx, e.y0.to_f64(), mx, e.y1.to_f64()) }
+        let (px, py) = back(place, ax, by)
+        let (qx, qy) = back(place, bx, ay)
+        edges.push(Edge { x0: std.f64.min(px, qx), y0: std.f64.min(py, qy), x1: std.f64.max(px, qx), y1: std.f64.max(py, qy) })
+    }
+}
+
+/// A place in the picture as a place on the page.
+fn back(p: Place, u: f64, v: f64) -> (f64, f64) {
+    let x = p.x + u / p.scale
+    let y = p.y - v / p.scale
+    if p.dir == 0 { (x, y) } else if p.dir == 1 { (0.0 - y, x) } else if p.dir == 2 { (0.0 - x, 0.0 - y) } else { (y, 0.0 - x) }
+}
+
+/// How far a letter reaches above and below the line it stands on, as parts of the font size.
+fn reach_of(c: u32) -> (f64, f64) {
+    if one_of(c, "acemnorsuvwxz") { return (0.48, 0.0) }
+    if one_of(c, "gpqy") { return (0.48, 0.21) }
+    if c == 106 || c == 81 { return (0.7, 0.2) }
+    if one_of(c, "()[]{}|/") { return (0.74, 0.2) }
+    if c == 44 || c == 59 { return (0.1, 0.13) }
+    if c == 46 || c == 95 { return (0.1, 0.0) }
+    if c == 45 || c == 8211 || c == 8212 || c == 61 || c == 126 || c == 32 { return (0.3, 0.0) }
+    (0.71, 0.0)
+}
+
+fn one_of(c: u32, list: [u8]) -> bool {
+    for b in list { if b.to_u32() == c { return true } }
+    false
+}
+
+/// The font size of a line and how much of it lies below the letters' feet, from the height of its
+/// box and from which letters are in it.
+fn size_of(l: ReadLine, scale: f64) -> (f64, f64) {
+    let up: f64 = 0.1
+    let down: f64 = 0.0
+    for c in l.ch {
+        let (u, d) = reach_of(c)
+        if u > up { up = u }
+        if d > down { down = d }
+    }
+    ((l.b.y1 - l.b.y0).to_f64() / scale / (up + down), down)
+}
+
+/// The size of most of the page's text.
+fn usual_size(lines: Vec<ReadLine>, scale: f64) -> f64 {
+    let all: Vec<(f64, u64)> = []
+    let total: u64 = 0
+    for l in lines { all.push((size_of(l, scale).0, l.ch.len())); total += l.ch.len() }
+    all.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let sum: u64 = 0
+    for a in all { sum += a.1; if sum * 2 >= total { return a.0 } }
+    0.0
+}
+
+/// Gives every letter a place. A size read off a picture is only roughly right, so lines near the
+/// page's `usual` size get exactly that; otherwise plain lines look like headings.
+fn place_letters(l: ReadLine, p: Place, usual: f64, mut out: Vec<Glyph>) {
+    let (size, down) = size_of(l, p.scale)
+    let y = p.y - l.b.y1.to_f64() / p.scale + down * size
+    if size > 0.85 * usual && size < 1.18 * usual { size = usual }
+    let n = l.ch.len()
+    for i in 0..n {
+        let at = p.x + l.at[i] / p.scale
+        // Halfway to the letters on both sides; the model only gives the middles.
+        let before = if i > 0 { (l.at[i] - l.at[i - 1]) / p.scale / 2.0 } else { 0.25 * size }
+        let after = if i + 1 < n { (l.at[i + 1] - l.at[i]) / p.scale / 2.0 } else { 0.25 * size }
+        out.push(Glyph { x0: at - std.f64.min(before, 0.5 * size), x1: at + std.f64.min(after, 0.5 * size), y, size, ch: l.ch[i], dir: p.dir, flags: 0 })
+    }
+}

@@ -1,0 +1,211 @@
+/// The code blocks of JPEG 2000 (ITU-T T.800 annex D): coefficients, one bit plane after the other.
+namespace bpdf
+
+// What is known at a coefficient. The low eight bits say which neighbours are not zero: left,
+// right, above, below, then the corners. The next four say which of the first four are negative.
+const NOT_ZERO: u16 = 0x1000
+const VISITED: u16 = 0x2000
+const REFINED: u16 = 0x4000
+const NEGATIVE: u16 = 0x8000
+
+/// Lookup tables from neighbours to contexts, and room to work in.
+struct BlockDecoder { zero: Vec<u8>, sign: Vec<u8>, flags: Vec<u16>, value: Vec<i32>, cx: Vec<u8> }
+
+/// One stretch of a block's data that the coder ended on its own: `d[from..to]` holds `passes`.
+@derive(Copy)
+struct Stretch { from: u64, to: u64, passes: u32 }
+
+/// Neighbour `i` of `f`: 0 if it is zero, else its sign.
+priv fn way(f: u32, i: u32) -> i32 { if ((f >> i) & 1) == 0 { 0 } else if ((f >> (i + 4)) & 1) == 1 { -1 } else { 1 } }
+
+fn block_decoder() -> BlockDecoder {
+    let zero: Vec<u8> = []
+    // Kind of band. 0: smooth sideways (LL, LH). 1: smooth up and down (HL). 2: neither (HH).
+    for kind in 0..3u64 {
+        for f in 0..256u32 {
+            let h = (f & 1) + ((f >> 1) & 1)
+            let v = ((f >> 2) & 1) + ((f >> 3) & 1)
+            let c = ((f >> 4) & 1) + ((f >> 5) & 1) + ((f >> 6) & 1) + (f >> 7)
+            if kind == 1 { let t = h; h = v; v = t }
+            zero.push(if kind == 2 {
+                let s = h + v
+                if c >= 3 { 8 } else if c == 2 { if s >= 1 { 7 } else { 6 } } else if c == 1 { if s >= 2 { 5 } else if s == 1 { 4 } else { 3 } } else if s >= 2 { 2 } else if s == 1 { 1 } else { 0 }
+            } else if h == 2 { 8 }
+            else if h == 1 { if v >= 1 { 7 } else if c >= 1 { 6 } else { 5 } }
+            else if v == 2 { 4 } else if v == 1 { 3 } else if c >= 2 { 2 } else if c == 1 { 1 } else { 0 })
+        }
+    }
+    // Context * 2 + whether the bit is turned round, from four neighbours and their signs.
+    let sign: Vec<u8> = []
+    for f in 0..256u32 {
+        let h = std.num.max(std.num.min(way(f, 0) + way(f, 1), 1), -1)
+        let v = std.num.max(std.num.min(way(f, 2) + way(f, 3), 1), -1)
+        let turned = h < 0 || (h == 0 && v < 0)
+        if turned { h = 0 - h; v = 0 - v }
+        let c: u8 = if h == 1 { if v == 1 { 13 } else if v == 0 { 12 } else { 11 } } else if v == 1 { 10 } else { 9 }
+        sign.push(c * 2 + (if turned { 1 } else { 0 }))
+    }
+    BlockDecoder { zero: move zero, sign: move sign, flags: [], value: [], cx: Vec.filled(19, 0) }
+}
+
+priv fn fresh_contexts(mut cx: Vec<u8>) {
+    for i in 0..19 { cx[i] = 0 }
+    cx[0] = 8
+    cx[17] = 6
+    cx[18] = 92
+}
+
+/// Tells the eight neighbours that the coefficient at `i` isn't zero. `row` is the width of the
+/// flags. `alone`: the row above belongs to a strip that may not look at this one.
+@inline
+priv fn mark(mut f: [u16], i: u64, row: u64, negative: bool, alone: bool) {
+    let n: u16 = if negative { 1 } else { 0 }
+    f[i] = f[i] | NOT_ZERO | (n << 15)
+    f[i - 1] = f[i - 1] | 0x0002 | (n << 9)
+    f[i + 1] = f[i + 1] | 0x0001 | (n << 8)
+    f[i + row] = f[i + row] | 0x0004 | (n << 10)
+    f[i + row - 1] = f[i + row - 1] | 0x0020
+    f[i + row + 1] = f[i + row + 1] | 0x0010
+    if alone { return }
+    f[i - row] = f[i - row] | 0x0008 | (n << 11)
+    f[i - row - 1] = f[i - row - 1] | 0x0080
+    f[i - row + 1] = f[i - row + 1] | 0x0040
+}
+
+@inline
+priv fn read_sign(d: [u8], mut m: Mq, mut cx: [u8], f: u16, table: [u8]) -> bool {
+    let s = table[((f & 15) | ((f >> 4) & 0xF0)).to_u64()]
+    (mq_bit(d, mut m, mut cx, (s >> 1).to_u64()) ^ (s & 1).to_u32()) == 1
+}
+
+/// Bits that aren't arithmetic coded. After a byte 0xFF only seven bits follow.
+priv struct Plain { at: u64, left: u32, last: u32 }
+
+priv fn plain_bit(d: [u8], mut p: Plain) -> u32 {
+    if p.left == 0 {
+        p.left = if p.last == 0xFF { 7 } else { 8 }
+        p.last = mq_byte(d, p.at)
+        p.at += 1
+    }
+    p.left -= 1
+    (p.last >> p.left) & 1
+}
+
+/// Fills `t.value` with the block's coefficients, times two. `planes`: how many bit planes it has.
+/// `style` as in the file: 1 some passes are plain bits, 2 contexts start anew at every pass,
+/// 8 strips don't look at the next one, 32 marks at the end of planes.
+fn read_block(d: [u8], parts: Vec<Stretch>, w: u64, h: u64, kind: u64, planes: u32, style: u32, mut t: BlockDecoder) {
+    let row = w + 2
+    t.flags = Vec.filled(row * (h + 2), 0)
+    t.value = Vec.filled(w * h, 0)
+    fresh_contexts(mut t.cx)
+    if planes == 0 || planes > 30 { return }
+    let plane = planes - 1
+    // 0: neighbours of what is known. 1: one more bit of what is known. 2: the rest.
+    let pass: u32 = 2
+    let count: u32 = 0
+    for part in parts {
+        let data = d[part.from..part.to]
+        let plain = (style & 1) != 0 && count >= 10 && pass != 2
+        let m = mq_start(data, 0)
+        let bits = Plain { at: 0, left: 0, last: 0 }
+        for _ in 0..part.passes {
+            if pass == 0 { near_pass(data, mut m, mut bits, plain, w, h, kind, plane, (style & 8) != 0, t.zero, t.sign, mut t.flags.view_of_mut(), mut t.value.view_of_mut(), mut t.cx.view_of_mut()) }
+            else if pass == 1 { more_pass(data, mut m, mut bits, plain, w, h, plane, mut t.flags.view_of_mut(), mut t.value.view_of_mut(), mut t.cx.view_of_mut()) }
+            else {
+                rest_pass(data, mut m, w, h, kind, plane, (style & 8) != 0, t.zero, t.sign, mut t.flags.view_of_mut(), mut t.value.view_of_mut(), mut t.cx.view_of_mut())
+                if (style & 32) != 0 { for _ in 0..4 { let _ = mq_bit(data, mut m, mut t.cx.view_of_mut(), 18) } }
+            }
+            if (style & 2) != 0 { fresh_contexts(mut t.cx) }
+            count += 1
+            pass += 1
+            if pass == 3 {
+                if plane == 0 { return }
+                pass = 0
+                plane -= 1
+            }
+        }
+    }
+}
+
+priv fn near_pass(d: [u8], mut m: Mq, mut bits: Plain, plain: bool, w: u64, h: u64, kind: u64, plane: u32, alone: bool, zero: [u8], sign: [u8], mut f: [u16], mut v: [i32], mut cx: [u8]) {
+    let row = w + 2
+    let table = zero[(kind * 256)..(kind * 256 + 256)]
+    let top: u64 = 0
+    while top < h {
+        let end = std.num.min(top + 4, h)
+        for x in 0..w {
+            for y in top..end {
+                let i = (y + 1) * row + x + 1
+                let k = f[i]
+                if (k & NOT_ZERO) != 0 || (k & 0xFF) == 0 { continue }
+                let one = if plain { plain_bit(d, mut bits) } else { mq_bit(d, mut m, mut cx, table[(k & 0xFF).to_u64()].to_u64()) }
+                if one == 1 {
+                    let negative = if plain { plain_bit(d, mut bits) == 1 } else { read_sign(d, mut m, mut cx, k, sign) }
+                    v[y * w + x] = 3i32 << plane.to_i32()
+                    mark(mut f, i, row, negative, alone && y == top)
+                }
+                f[i] = f[i] | VISITED
+            }
+        }
+        top += 4
+    }
+}
+
+priv fn more_pass(d: [u8], mut m: Mq, mut bits: Plain, plain: bool, w: u64, h: u64, plane: u32, mut f: [u16], mut v: [i32], mut cx: [u8]) {
+    let row = w + 2
+    let half = 1i32 << plane.to_i32()
+    let top: u64 = 0
+    while top < h {
+        let end = std.num.min(top + 4, h)
+        for x in 0..w {
+            for y in top..end {
+                let i = (y + 1) * row + x + 1
+                let k = f[i]
+                if (k & (NOT_ZERO | VISITED)) != NOT_ZERO { continue }
+                let c: u64 = if (k & REFINED) != 0 { 16 } else if (k & 0xFF) != 0 { 15 } else { 14 }
+                let one = if plain { plain_bit(d, mut bits) } else { mq_bit(d, mut m, mut cx, c) }
+                v[y * w + x] += if one == 1 { half } else { 0 - half }
+                f[i] = k | REFINED
+            }
+        }
+        top += 4
+    }
+}
+
+priv fn rest_pass(d: [u8], mut m: Mq, w: u64, h: u64, kind: u64, plane: u32, alone: bool, zero: [u8], sign: [u8], mut f: [u16], mut v: [i32], mut cx: [u8]) {
+    let row = w + 2
+    let table = zero[(kind * 256)..(kind * 256 + 256)]
+    let top: u64 = 0
+    while top < h {
+        let end = std.num.min(top + 4, h)
+        for x in 0..w {
+            let y = top
+            let i = (y + 1) * row + x + 1
+            // Four in a column with nothing around them are coded together.
+            let found = false
+            if end - top == 4 && ((f[i] | f[i + row] | f[i + 2 * row] | f[i + 3 * row]) & (NOT_ZERO | VISITED | 0xFF)) == 0 {
+                if mq_bit(d, mut m, mut cx, 17) == 0 { continue }
+                let skip = mq_bit(d, mut m, mut cx, 18) * 2
+                skip += mq_bit(d, mut m, mut cx, 18)
+                y += skip.to_u64()
+                found = true
+            }
+            while y < end {
+                let at = (y + 1) * row + x + 1
+                let k = f[at]
+                if (k & (NOT_ZERO | VISITED)) == 0 {
+                    if found || mq_bit(d, mut m, mut cx, table[(k & 0xFF).to_u64()].to_u64()) == 1 {
+                        let negative = read_sign(d, mut m, mut cx, k, sign)
+                        v[y * w + x] = 3i32 << plane.to_i32()
+                        mark(mut f, at, row, negative, alone && y == top)
+                    }
+                }
+                found = false
+                f[at] = f[at] & (0xFFFF ^ VISITED)
+                y += 1
+            }
+        }
+        top += 4
+    }
+}

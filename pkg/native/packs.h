@@ -9,7 +9,8 @@
 #include <unistd.h>
 
 // The boot adapters accept only the runtime selector, never caller paths.
-static const char *const packs[] = {"base", "blood", "python", "node", "bash", "browser"};
+static const char *const packs[] = {"base", "blood", "python", "node", "bash", "browser", "pdf"};
+#define PACK_COUNT 7
 static int selection;
 
 static int selected(int i) {
@@ -17,7 +18,7 @@ static int selected(int i) {
 }
 
 static int select_packs(const char *dir, int bits) {
-    if (bits < 0 || bits > 31) return -1;
+    if (bits < 0 || bits > 63) return -1;
     selection = bits;
     char path[PATH_MAX], line[32];
     // Managed installations hold the shared lock for this VM's lifetime.
@@ -38,17 +39,21 @@ static int select_packs(const char *dir, int bits) {
     unsigned installed = 0;
     while (fgets(line, sizeof(line), profile)) {
         line[strcspn(line, "\n")] = 0;
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < PACK_COUNT; i++) {
             if (!strcmp(line, packs[i])) installed |= 1u << i;
         }
     }
     fclose(profile);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < PACK_COUNT; i++) {
         if (!selected(i)) continue;
         struct stat st;
         if (!(installed & (1u << i)) ||
             snprintf(path, sizeof(path), "%s/%s.sqfs", dir, packs[i]) >= (int)sizeof(path) ||
             lstat(path, &st) || !S_ISREG(st.st_mode) || !st.st_size) {
+            if (!strcmp(packs[i], "pdf")) {
+                fprintf(stderr, "sandbox: missing runtime pack 'pdf'; it needs a source build with PACKS=pdf\n");
+                return -1;
+            }
             fprintf(stderr, "sandbox: missing runtime pack '%s'; use blood-sandbox install %s or rebuild with PACKS\n",
                     packs[i], packs[i]);
             return -1;

@@ -1,0 +1,406 @@
+/// JPEG 2000 pictures (ITU-T T.800) as grey. Scanners use them for the colour layers of a page.
+namespace bpdf
+
+@derive(Copy)
+priv struct Component { dx: u64, dy: u64, bits: u32 }
+
+/// Places are on the grid that all components share.
+priv struct Frame { x0: u64, y0: u64, x1: u64, y1: u64, tw: u64, th: u64, tx: u64, ty: u64, comps: Vec<Component> }
+
+/// One tile: its settings and the bytes of all its parts.
+priv struct Tile { number: u64, setup: JpxSetup, data: Vec<u8> }
+
+/// Bigger pictures are read at half the size, or a quarter: letters need no more, and memory is short.
+const JPX_PIXELS: u64 = 20_000_000
+const JPX_BLOCKS: u64 = 3_000_000
+
+/// What the colours of a file mean: how many there are, and the grey of each entry of its palette.
+/// `bright`: the first component is the brightness.
+priv struct Colours { n: u64, greys: Vec<u8>, bright: bool }
+
+/// `n` and `greys` are the colours the PDF gives, or 0 if it leaves that to the file.
+pub fn read_jpx(d: [u8], n: u64, greys: Vec<u8>) -> Option<Gray> {
+    let colours = Colours { n, greys: greys.clone(), bright: false }
+    let at: u64 = 0
+    if d.len() < 12 { return .None }
+    if !(d[0] == 0xFF && d[1] == 0x4F) {
+        let own = Colours { n: 0, greys: [], bright: false }
+        at = find_stream(d, mut own)?
+        if n == 0 { colours = own }
+    }
+    read_stream(d[at..d.len()], mut colours)
+}
+
+/// Goes through the boxes of a JP2 file to the picture itself.
+priv fn find_stream(d: [u8], mut c: Colours) -> Option<u64> {
+    let at: u64 = 0
+    let end = d.len()
+    while at + 8 <= end {
+        let size = number32(d, at)
+        let kind = number32(d, at + 4)
+        let from = at + 8
+        if size == 1 { size = number32(d, at + 12); from = at + 16 }
+        if kind == 0x6A703263 { return if from < d.len() { .Some(from) } else { .None } }
+        // The header is a box of boxes: go in.
+        if kind == 0x6A703268 { at = from; continue }
+        if kind == 0x636F6C72 && c.n == 0 && from + 7 <= d.len() && d[from] == 1 {
+            let space = number32(d, from + 3)
+            c.n = if space == 17 { 1 } else if space == 12 { 4 } else { 3 }
+            c.bright = space == 18
+        }
+        if kind == 0x70636C72 && from + 3 <= d.len() {
+            let entries = number16(d, from).to_u64()
+            let columns = d[from + 2].to_u64()
+            let first = from + 3 + columns
+            if columns > 0 && entries <= 1024 && first + entries * columns <= d.len() {
+                for i in 0..entries { c.greys.push(grey_of(d, first + i * columns, if columns >= 3 { 3 } else { 1 })) }
+            }
+        }
+        if size == 0 || size < from - at { return .None }
+        at += size
+    }
+    .None
+}
+
+priv fn up_div(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+priv fn read_stream(d: [u8], mut colours: Colours) -> Option<Gray> {
+    if number16(d, 2) != 0xFF51 || d.len() < 42 { return .None }
+    let f = Frame { x1: number32(d, 8), y1: number32(d, 12), x0: number32(d, 16), y0: number32(d, 20), tw: number32(d, 24), th: number32(d, 28), tx: number32(d, 32), ty: number32(d, 36), comps: [] }
+    let count = number16(d, 40).to_u64()
+    if count == 0 || count > 64 || 42 + count * 3 > d.len() || f.tw == 0 || f.th == 0 { return .None }
+    for i in 0..count {
+        let at = 42 + i * 3
+        let c = Component { bits: (d[at] & 127).to_u32() + 1, dx: d[at + 1].to_u64(), dy: d[at + 2].to_u64() }
+        if c.dx == 0 || c.dy == 0 || c.bits > 24 { return .None }
+        f.comps.push(c)
+    }
+    if f.x1 <= f.x0 || f.y1 <= f.y0 || f.tx > f.x0 || f.ty > f.y0 || f.tx + f.tw <= f.x0 || f.ty + f.th <= f.y0 || f.x1 > 0x7FFFFFFF || f.y1 > 0x7FFFFFFF { return .None }
+    let setup = JpxSetup { layers: 1, order: 0, mixed: false, start_marks: false, end_marks: false, coding: [], own_coding: Vec.filled(count, false), rounding: [], own_rounding: Vec.filled(count, false), shift: Vec.filled(count, 0), orders: [] }
+    for _ in 0..count {
+        setup.coding.push(Coding { levels: 0, wide: 6, high: 6, style: 0, exact: true, areas: [] })
+        setup.rounding.push(Rounding { kind: 0, spare: 0, steps: [] })
+    }
+    let tiles: Vec<Tile> = []
+    let at: u64 = 4 + number16(d, 4).to_u64()
+    while at + 4 <= d.len() {
+        let mark = number16(d, at)
+        let size = number16(d, at + 2).to_u64()
+        if mark == 0xFF90 {
+            let .Some(next) = read_tile_part(d, at, f, setup, mut tiles) else { break }
+            at = next
+            continue
+        }
+        if mark == 0xFFD9 { break }
+        if mark < 0xFF00 || size < 2 || at + 2 + size > d.len() { break }
+        // Packet headers kept apart from the packets: nobody writes them.
+        if mark == 0xFF60 { return .None }
+        read_setting(mark, d[(at + 4)..(at + 2 + size)], mut setup)?
+        at += 2 + size
+    }
+    if tiles.len() == 0 { return .None }
+    let first = f.comps[0]
+    let less: u64 = 0
+    let x0 = up_div(f.x0, first.dx)
+    let y0 = up_div(f.y0, first.dy)
+    let x1 = up_div(f.x1, first.dx)
+    let y1 = up_div(f.y1, first.dy)
+    while (up_div(x1, 1u64 << less) - up_div(x0, 1u64 << less)) * (up_div(y1, 1u64 << less) - up_div(y0, 1u64 << less)) > JPX_PIXELS { less += 1; if less > 8 { return .None } }
+    for t in tiles { for c in t.setup.coding { if c.levels < less { return .None } } }
+    let scale = 1u64 << less
+    let left = up_div(x0, scale)
+    let top = up_div(y0, scale)
+    let g = Gray { w: up_div(x1, scale) - left, h: up_div(y1, scale) - top, px: [] }
+    if g.w == 0 || g.h == 0 { return .None }
+    g.px = Vec.filled(g.w * g.h, 255)
+    if colours.n == 0 { colours.n = if count >= 3 { 3 } else { 1 } }
+    if colours.greys.len() > 0 { colours.n = 1 }
+    if colours.n > count { colours.n = 1 }
+    let work: u64 = JPX_BLOCKS
+    let decoder = block_decoder()
+    for t in tiles { read_tile(f, t, less, colours, left, top, mut g, mut work, mut decoder)? }
+    .Some(g)
+}
+
+/// Settings from the main header or a tile's own.
+priv fn read_setting(mark: u32, b: [u8], mut s: JpxSetup) -> Option<bool> {
+    let wide: u64 = if s.coding.len() < 257 { 1 } else { 2 }
+    let n = s.coding.len()
+    if mark == 0xFF52 {
+        if b.len() < 10 { return .None }
+        s.start_marks = (b[0] & 2) != 0
+        s.end_marks = (b[0] & 4) != 0
+        s.order = b[1].to_u32()
+        s.layers = number16(b, 2).to_u64()
+        s.mixed = b[4] == 1
+        let c = read_coding(b[5..b.len()], (b[0] & 1) != 0)?
+        for i in 0..n { if !s.own_coding[i] { s.coding[i] = c.clone() } }
+    } else if mark == 0xFF53 {
+        if b.len() < wide + 6 { return .None }
+        let i = if wide == 1 { b[0].to_u64() } else { number16(b, 0).to_u64() }
+        if i >= n { return .None }
+        s.coding[i] = read_coding(b[(wide + 1)..b.len()], (b[wide] & 1) != 0)?
+        s.own_coding[i] = true
+    } else if mark == 0xFF5C {
+        let r = read_rounding(b)?
+        for i in 0..n { if !s.own_rounding[i] { s.rounding[i] = r.clone() } }
+    } else if mark == 0xFF5D {
+        if b.len() < wide + 1 { return .None }
+        let i = if wide == 1 { b[0].to_u64() } else { number16(b, 0).to_u64() }
+        if i >= n { return .None }
+        s.rounding[i] = read_rounding(b[wide..b.len()])?
+        s.own_rounding[i] = true
+    } else if mark == 0xFF5E {
+        if b.len() < wide + 2 { return .None }
+        let i = if wide == 1 { b[0].to_u64() } else { number16(b, 0).to_u64() }
+        if i >= n || b[wide + 1] > 24 { return .None }
+        s.shift[i] = b[wide + 1].to_u32()
+    } else if mark == 0xFF5F {
+        let size = 5 + wide * 2
+        let at: u64 = 0
+        while at + size <= b.len() && s.orders.len() < 64 {
+            let last = at + 4 + wide
+            let end = if wide == 1 { b[last].to_u64() } else { number16(b, last).to_u64() }
+            s.orders.push(Order {
+                res: b[at].to_u64(), comp: if wide == 1 { b[at + 1].to_u64() } else { number16(b, at + 1).to_u64() }, layers: number16(b, at + 1 + wide).to_u64(),
+                res_end: b[at + 3 + wide].to_u64(), comp_end: if end == 0 { 16384 } else { end }, kind: b[at + size - 1].to_u32(),
+            })
+            at += size
+        }
+    } else if mark == 0xFF61 { return .None }
+    .Some(true)
+}
+
+priv fn read_coding(b: [u8], areas: bool) -> Option<Coding> {
+    if b.len() < 5 { return .None }
+    let c = Coding { levels: b[0].to_u64(), wide: (b[1] & 15).to_u32() + 2, high: (b[2] & 15).to_u32() + 2, style: b[3].to_u32(), exact: b[4] == 1, areas: [] }
+    if c.levels > 32 || c.wide > 10 || c.high > 10 || c.wide + c.high > 12 { return .None }
+    for r in 0..(c.levels + 1) {
+        if areas { if 5 + r >= b.len() { return .None }; c.areas.push(((b[5 + r] & 15).to_u32(), (b[5 + r] >> 4).to_u32())) } else { c.areas.push((15, 15)) }
+    }
+    .Some(c)
+}
+
+priv fn read_rounding(b: [u8]) -> Option<Rounding> {
+    if b.len() < 1 { return .None }
+    let r = Rounding { kind: (b[0] & 31).to_u32(), spare: (b[0] >> 5).to_u32(), steps: [] }
+    if r.kind == 0 { for i in 1..b.len() { r.steps.push(((b[i] >> 3).to_u32(), 0)) } }
+    else { for i in 0..((b.len() - 1) / 2) { let v = number16(b, 1 + i * 2); r.steps.push((v >> 11, v & 2047)) } }
+    if r.steps.len() == 0 { .None } else { .Some(r) }
+}
+
+/// A part of a tile: its own settings, then packets. Gives the place after it.
+priv fn read_tile_part(d: [u8], start: u64, f: Frame, main: JpxSetup, mut tiles: Vec<Tile>) -> Option<u64> {
+    let number = number16(d, start + 4).to_u64()
+    let size = number32(d, start + 6)
+    let end = if size == 0 { d.len() } else { std.num.min(start + size, d.len()) }
+    if number >= up_div(f.x1 - f.tx, f.tw) * up_div(f.y1 - f.ty, f.th) { return .None }
+    let i: u64 = 0
+    while i < tiles.len() && tiles[i].number != number { i += 1 }
+    if i == tiles.len() {
+        let s = main.clone()
+        for k in 0..s.own_coding.len() { s.own_coding[k] = false; s.own_rounding[k] = false }
+        tiles.push(Tile { number, setup: move s, data: [] })
+    }
+    let at = start + 12
+    let own_orders = false
+    while at + 2 <= end {
+        let mark = number16(d, at)
+        if mark == 0xFF93 {
+            if at + 2 < end { tiles[i].data.push_bytes(d[(at + 2)..end]) }
+            return .Some(end)
+        }
+        let len = number16(d, at + 2).to_u64()
+        if len < 2 || at + 2 + len > end { return .None }
+        if mark == 0xFF5F && !own_orders { own_orders = true; if tiles[i].data.len() == 0 { tiles[i].setup.orders.clear() } }
+        read_setting(mark, d[(at + 4)..(at + 2 + len)], mut tiles[i].setup)?
+        at += 2 + len
+    }
+    .None
+}
+
+/// Reads a tile and puts it in its place in `g`, whose corner is at (left, top). `less`: how many
+/// times the size is halved.
+priv fn read_tile(f: Frame, t: Tile, less: u64, colours: Colours, left: u64, top: u64, mut g: Gray, mut work: u64, mut decoder: BlockDecoder) -> Option<bool> {
+    let across = up_div(f.x1 - f.tx, f.tw)
+    let p = t.number % across
+    let q = t.number / across
+    let x0 = std.num.max(f.tx + p * f.tw, f.x0)
+    let y0 = std.num.max(f.ty + q * f.th, f.y0)
+    let x1 = std.num.min(f.tx + (p + 1) * f.tw, f.x1)
+    let y1 = std.num.min(f.ty + (q + 1) * f.th, f.y1)
+    let bands: Vec<Band> = []
+    let blocks: Vec<Block> = []
+    let areas: Vec<Area> = []
+    for c in 0..f.comps.len() {
+        cut_up(t.setup, c, f.comps[c], up_div(x0, f.comps[c].dx), up_div(y0, f.comps[c].dy), up_div(x1, f.comps[c].dx), up_div(y1, f.comps[c].dy), x0, y0, mut bands, mut blocks, mut areas, mut work)?
+    }
+    read_packets(t.data, mut areas, mut blocks, t.setup)
+    // Mixed colours come as brightness and two differences: the brightness is all that is needed.
+    let n = if colours.n < 3 || colours.bright || t.setup.mixed { 1 } else { colours.n }
+    let planes: Vec<Vec<u8>> = []
+    let widths: Vec<u64> = []
+    for c in 0..n {
+        let k = f.comps[c]
+        let (px, w) = read_component(t.setup, c, k.bits, up_div(x0, k.dx), up_div(y0, k.dy), up_div(x1, k.dx), up_div(y1, k.dy), less, bands, blocks, colours.greys.len() > 0, mut decoder)?
+        planes.push(move px)
+        widths.push(w)
+    }
+    let first = f.comps[0]
+    let scale = 1u64 << less
+    let to_x = up_div(up_div(x0, first.dx), scale) - left
+    let to_y = up_div(up_div(y0, first.dy), scale) - top
+    let w = widths[0]
+    if w == 0 { return .Some(true) }
+    let h = planes[0].len() / w
+    let one: Vec<u8> = Vec.filled(4, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let v = planes[0][y * w + x]
+            if n >= 3 {
+                for c in 0..n {
+                    let k = f.comps[c]
+                    let i = y * first.dy / k.dy * widths[c] + x * first.dx / k.dx
+                    one[c & 3] = if i < planes[c].len() { planes[c][i] } else { 255 }
+                }
+                v = grey_of(one, 0, n)
+            } else if colours.greys.len() > 0 { v = if v.to_u64() < colours.greys.len() { colours.greys[v.to_u64()] } else { 0 } }
+            g.px[(to_y + y) * g.w + to_x + x] = v
+        }
+    }
+    .Some(true)
+}
+
+/// Lists the bands, blocks and precincts of a component, which covers x0..x1 by y0..y1.
+priv fn cut_up(s: JpxSetup, comp: u64, k: Component, x0: u64, y0: u64, x1: u64, y1: u64, tile_x: u64, tile_y: u64, mut bands: Vec<Band>, mut blocks: Vec<Block>, mut areas: Vec<Area>, mut work: u64) -> Option<bool> {
+    let c = s.coding[comp]
+    let q = s.rounding[comp]
+    if x1 <= x0 || y1 <= y0 { return .Some(true) }
+    // A file without these settings says nothing about its coefficients.
+    if q.steps.len() == 0 || c.areas.len() == 0 { return .None }
+    for r in 0..(c.levels + 1) {
+        let down = c.levels - r
+        let (rx0, ry0, rx1, ry1) = (up_div(x0, 1u64 << down), up_div(y0, 1u64 << down), up_div(x1, 1u64 << down), up_div(y1, 1u64 << down))
+        let first_band = bands.len()
+        let level = if r == 0 { down } else { down + 1 }
+        for kind in 0..(if r == 0 { 1u64 } else { 3 }) {
+            // 0: smooth both ways. Else 1 detail sideways, 2 detail up and down, 3 both.
+            let which = if r == 0 { 0 } else { kind + 1 }
+            let at = if r == 0 { 0 } else { (r - 1) * 3 + kind + 1 }
+            let (power, part) = if q.kind == 1 { (if r > 1 { if q.steps[0].0 + 1 >= r.to_u32() { q.steps[0].0 + 1 - r.to_u32() } else { 0 } } else { q.steps[0].0 }, q.steps[0].1) } else if at < q.steps.len() { q.steps[at] } else { return .None }
+            let step = std.f64.pow(2.0, k.bits.to_f64() - power.to_f64()) * (1.0 + part.to_f64() / 2048.0)
+            let planes = q.spare + power
+            bands.push(Band {
+                comp, res: r, x0: band_edge(x0, level, (which & 1) == 1), y0: band_edge(y0, level, which >= 2), x1: band_edge(x1, level, (which & 1) == 1), y1: band_edge(y1, level, which >= 2),
+                left: if (which & 1) == 1 { up_div(x1, 1u64 << (down + 1)) - up_div(x0, 1u64 << (down + 1)) } else { 0 },
+                top: if which >= 2 { up_div(y1, 1u64 << (down + 1)) - up_div(y0, 1u64 << (down + 1)) } else { 0 },
+                kind: if which == 1 { 1 } else if which == 3 { 2 } else { 0 }, planes: if planes > 0 { planes - 1 } else { 0 }, step: (step * 0.5).to_f32(),
+            })
+        }
+        if rx1 <= rx0 || ry1 <= ry0 { continue }
+        let (pw, ph) = c.areas[r]
+        if r > 0 && (pw == 0 || ph == 0) { return .None }
+        let (px0, py0) = (rx0 >> pw, ry0 >> ph)
+        let (px1, py1) = (up_div(rx1, 1u64 << pw), up_div(ry1, 1u64 << ph))
+        // Precincts and blocks in a band are half as big, because the band is.
+        let half: u32 = if r == 0 { 0 } else { 1 }
+        let bw = std.num.min(c.wide, pw - half)
+        let bh = std.num.min(c.high, ph - half)
+        for py in py0..py1 {
+            for px in px0..px1 {
+                if work < 4 { return .None }
+                work -= 1
+                let x = if (px << pw) < rx0 { tile_x } else { (px << (pw.to_u64() + down)) * k.dx }
+                let y = if (py << ph) < ry0 { tile_y } else { (py << (ph.to_u64() + down)) * k.dy }
+                let a = Area { comp, res: r, number: (py - py0) * (px1 - px0) + px - px0, x, y, done: 0, bands: [] }
+                for i in first_band..bands.len() {
+                    let b = bands[i]
+                    let ax0 = std.num.max(px << (pw - half), b.x0)
+                    let ay0 = std.num.max(py << (ph - half), b.y0)
+                    let ax1 = std.num.min((px + 1) << (pw - half), b.x1)
+                    let ay1 = std.num.min((py + 1) << (ph - half), b.y1)
+                    if ax1 <= ax0 || ay1 <= ay0 { continue }
+                    let (cx0, cy0) = (ax0 >> bw, ay0 >> bh)
+                    let w = up_div(ax1, 1u64 << bw) - cx0
+                    let h = up_div(ay1, 1u64 << bh) - cy0
+                    if w * h > work { return .None }
+                    work -= w * h
+                    a.bands.push(AreaBand { first: blocks.len(), w, h, seen: pyramid(w, h), missing: pyramid(w, h) })
+                    for cy in cy0..(cy0 + h) {
+                        for cx in cx0..(cx0 + w) {
+                            blocks.push(Block {
+                                band: i, x0: std.num.max(cx << bw, ax0), y0: std.num.max(cy << bh, ay0), x1: std.num.min((cx + 1) << bw, ax1), y1: std.num.min((cy + 1) << bh, ay1),
+                                seen: false, missing: 0, size_bits: 3, parts: [], data: [],
+                            })
+                        }
+                    }
+                }
+                areas.push(move a)
+            }
+        }
+    }
+    .Some(true)
+}
+
+/// Where a band starts or ends that begins at `v` in the full picture.
+priv fn band_edge(v: u64, level: u64, detail: bool) -> u64 {
+    let from = if detail { 1u64 << (level - 1) } else { 0 }
+    if v <= from { 0 } else { up_div(v - from, 1u64 << level) }
+}
+
+/// The samples of one component as bytes, and how wide its rows are. `raw`: numbers of a palette.
+priv fn read_component(s: JpxSetup, comp: u64, bits: u32, x0: u64, y0: u64, x1: u64, y1: u64, less: u64, bands: Vec<Band>, blocks: Vec<Block>, raw: bool, mut t: BlockDecoder) -> Option<(Vec<u8>, u64)> {
+    let c = s.coding[comp]
+    if c.levels < less { return .None }
+    let last = c.levels - less
+    let w = up_div(x1, 1u64 << less) - up_div(x0, 1u64 << less)
+    let h = up_div(y1, 1u64 << less) - up_div(y0, 1u64 << less)
+    if w == 0 || h == 0 || w * h > JPX_PIXELS + 65536 { return if w * h == 0 { .Some(([], 0)) } else { .None } }
+    let whole: Vec<i32> = Vec.filled(if c.exact { w * h } else { 0 }, 0)
+    let parts: Vec<f32> = Vec.filled(if c.exact { 0 } else { w * h }, 0.0f32)
+    let shift = s.shift[comp]
+    for b in blocks {
+        let k = bands[b.band]
+        if k.comp != comp || k.res > last || b.parts.len() == 0 { continue }
+        let planes = k.planes + shift
+        if planes <= b.missing { continue }
+        let bw = b.x1 - b.x0
+        let bh = b.y1 - b.y0
+        read_block(b.data, b.parts, bw, bh, k.kind, planes - b.missing, c.style, mut t)
+        // A part of the picture that matters more was moved up by whole planes.
+        if shift > 0 { for i in 0..t.value.len() { if (t.value[i] >> (shift + 1).to_i32()) > 0 { t.value[i] = t.value[i] >> shift.to_i32() } } }
+        for y in 0..bh {
+            let to = (k.top + b.y0 - k.y0 + y) * w + k.left + b.x0 - k.x0
+            let from = y * bw
+            let row = (y + 1) * (bw + 2) + 1
+            if c.exact {
+                for x in 0..bw { let v = t.value[from + x] >> 1; whole[to + x] = if (t.flags[row + x] & NEGATIVE) != 0 { 0 - v } else { v } }
+            } else {
+                for x in 0..bw { let v = t.value[from + x].to_f32() * k.step; parts[to + x] = if (t.flags[row + x] & NEGATIVE) != 0 { 0.0f32 - v } else { v } }
+            }
+        }
+    }
+    let room_whole: Vec<i32> = Vec.filled(whole.len(), 0)
+    let room_parts: Vec<f32> = Vec.filled(parts.len(), 0.0f32)
+    for r in 1..(last + 1) {
+        let down = 1u64 << (c.levels - r)
+        let (ax, ay, bx, by) = (up_div(x0, down), up_div(y0, down), up_div(x1, down), up_div(y1, down))
+        if bx <= ax || by <= ay { continue }
+        if c.exact { join_exact(mut whole.view_of_mut(), mut room_whole.view_of_mut(), w, ax, bx, ay, by) }
+        else { join_smooth(mut parts.view_of_mut(), mut room_parts.view_of_mut(), w, ax, bx, ay, by) }
+    }
+    let out: Vec<u8> = Vec.with_capacity(w * h)
+    let middle = 1i32 << (bits - 1).to_i32()
+    let most = middle * 2 - 1
+    for i in 0..(w * h) {
+        let v = middle + (if c.exact { whole[i] } else { nearest(parts[i]) })
+        v = if v < 0 { 0 } else if v > most { most } else { v }
+        out.push((if raw || bits == 8 { std.num.min(v, 255) } else if bits > 8 { v >> (bits - 8).to_i32() } else { v * 255 / most }).to_u8())
+    }
+    .Some((move out, w))
+}
+
+@inline
+priv fn nearest(v: f32) -> i32 {
+    if v > 1.0e7f32 { 10000000 } else if v < -1.0e7f32 { -10000000 } else if v >= 0.0f32 { (v + 0.5f32).to_i32() } else { 0 - (0.5f32 - v).to_i32() }
+}

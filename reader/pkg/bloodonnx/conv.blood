@@ -1,0 +1,887 @@
+namespace bloodonnx
+
+pub struct ConvSpec {
+    pub sh: u64,
+    pub sw: u64,
+    pub pt: i64,
+    pub pb: i64,
+    pub pl: i64,
+    pub pr: i64,
+    pub dh: u64,
+    pub dw: u64,
+    pub group: u64,
+    pub opad_h: u64,
+    pub opad_w: u64,
+}
+
+pub fn ConvSpec.default() -> ConvSpec {
+    ConvSpec { sh: 1u64, sw: 1u64, pt: 0i64, pb: 0i64, pl: 0i64, pr: 0i64, dh: 1u64, dw: 1u64, group: 1u64, opad_h: 0u64, opad_w: 0u64 }
+}
+
+fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+fn floor_div_i64(a: i64, b: i64) -> i64 {
+    if a >= 0i64 { a / b } else { 0i64 - ((0i64 - a + b - 1i64) / b) }
+}
+
+fn ceil_div_i64(a: i64, b: i64) -> i64 {
+    0i64 - floor_div_i64(0i64 - a, b)
+}
+
+fn conv_dim(inp: u64, k: u64, stride: u64, dil: u64, p0: i64, p1: i64) -> i64 fails { RunError } {
+    let num = inp.to_i64() + p0 + p1 - (dil * (k - 1u64) + 1u64).to_i64()
+    if num < 0i64 { fail rerr("convolution output dimension is negative") }
+    num / stride.to_i64() + 1i64
+}
+
+pub fn conv_f32(x: Tensor, w: Tensor, bias: Tensor, spec: ConvSpec) -> Tensor fails { RunError } {
+    if !(x.dtype is .F32) || !(w.dtype is .F32) { fail rerr("Conv expects float32 tensors") }
+    if x.shape.len() != 4u64 || w.shape.len() != 4u64 { fail rerr("Conv supports 2D NCHW only") }
+    let n = x.shape[0u64]
+    let cin = x.shape[1u64]
+    let h = x.shape[2u64]
+    let wd = x.shape[3u64]
+    let cout = w.shape[0u64]
+    let cin_g = w.shape[1u64]
+    let kh = w.shape[2u64]
+    let kw = w.shape[3u64]
+    let g = spec.group
+    if g == 0u64 || cin % g != 0u64 || cout % g != 0u64 || cin_g != cin / g {
+        fail rerr("invalid Conv group/channel sizes")
+    }
+    if spec.sh == 0u64 || spec.sw == 0u64 || spec.dh == 0u64 || spec.dw == 0u64 {
+        fail rerr("Conv stride/dilation must be positive")
+    }
+    if kh == 0u64 || kw == 0u64 { fail rerr("Conv kernel must be non-empty") }
+    let oh_i = conv_dim(h, kh, spec.sh, spec.dh, spec.pt, spec.pb)?
+    let ow_i = conv_dim(wd, kw, spec.sw, spec.dw, spec.pl, spec.pr)?
+    let oh = oh_i.to_u64()
+    let ow = ow_i.to_u64()
+    let out = zeros_f32([n, cout, oh, ow])
+    if out.f.len() == 0u64 { return out }
+    let yv = out.f.view_of_mut()
+    let xv = x.f.view_of()
+    let wv = w.f.view_of()
+    let bv = bias.f.view_of()
+    // Fast path: 1x1 stride 1, no padding, no dilation.
+    if kh == 1u64 && kw == 1u64 && spec.sh == 1u64 && spec.sw == 1u64 && spec.pt == 0i64 && spec.pb == 0i64 && spec.pl == 0i64 && spec.pr == 0i64 && spec.dh == 1u64 && spec.dw == 1u64 {
+        if g == 1u64 { conv_packed(xv, wv, bv, mut yv, n, cin, cout, 1, h * wd, 1, 1, 1, h * wd, spec) }
+        else { conv_1x1(xv, wv, bv, mut yv, n, cin, cout, h * wd, g, cin_g, cout / g) }
+        return out
+    }
+    // Fast path: 3x3 stride-1 regular convolution via per-row im2col + GEMM.
+    if kh == 3u64 && kw == 3u64 && spec.sh == 1u64 && spec.sw == 1u64 && spec.dh == 1u64 && spec.dw == 1u64 && g == 1u64 {
+        conv3x3_im2col(xv, wv, bv, mut yv, n, cin, cout, h, wd, oh, ow, spec)
+        return out
+    }
+    // Fast path: depthwise convolution (groups == Cin == Cout, one input channel per group).
+    if g == cin && cout == cin && cin_g == 1u64 {
+        if spec.sw == 1u64 && spec.dh == 1u64 && spec.dw == 1u64 && ow >= 8u64 && spec.pl >= 0i64 && spec.pr >= 0i64 && spec.pt >= 0i64 && spec.pb >= 0i64 {
+            conv_depthwise_rows(xv, wv, bv, mut yv, n, cin, h, wd, kh, kw, oh, ow, spec)
+        } else { conv_depthwise(xv, wv, bv, mut yv, n, cin, h, wd, kh, kw, oh, ow, spec) }
+        return out
+    }
+    if g == 1u64 { conv_packed(xv, wv, bv, mut yv, n, cin, cout, h, wd, kh, kw, oh, ow, spec) }
+    else { conv_generic(xv, wv, bv, mut yv, n, cin, cout, h, wd, kh, kw, oh, ow, spec) }
+    out
+}
+
+fn conv_1x1(xv: [f32], wv: [f32], bias: [f32], mut yv: [f32], n: u64, cin: u64, cout: u64, s: u64, g: u64, cin_g: u64, cout_g: u64) {
+    // Cache-blocked GEMM: a spatial tile of the input panel stays in L2 while
+    // all output channels reuse it. C tiles accumulate across K blocks in y.
+    let ntile = 256u64
+    let kblock = 128u64
+    let ni = 0u64
+    while ni < n {
+        let gi = 0u64
+        while gi < g {
+            let obase = (ni * cout + gi * cout_g) * s
+            let xbase = (ni * cin + gi * cin_g) * s
+            let wbase = gi * cout_g * cin_g
+            let jc = 0u64
+            while jc < s {
+                let jend = min64(s, jc + ntile)
+                let kb = 0u64
+                while kb < cin_g {
+                    let kend = min64(cin_g, kb + kblock)
+                    let oc = 0u64
+                    while oc + 4u64 <= cout_g {
+                        let r0 = obase + oc * s
+                        let r1 = r0 + s
+                        let r2 = r1 + s
+                        let r3 = r2 + s
+                        let b0 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc] }
+                        let b1 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc + 1u64] }
+                        let b2 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc + 2u64] }
+                        let b3 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc + 3u64] }
+                        let w0base = wbase + (oc + 0u64) * cin_g
+                        let w1base = wbase + (oc + 1u64) * cin_g
+                        let w2base = wbase + (oc + 2u64) * cin_g
+                        let w3base = wbase + (oc + 3u64) * cin_g
+                        let j = jc
+                        while jend - j >= 16u64 {
+                            let a0 = if kb == 0u64 { std.simd.f32x8.splat(b0) } else { std.simd.f32x8.load_slice(yv, r0 + j) }
+                            let a1 = if kb == 0u64 { std.simd.f32x8.splat(b1) } else { std.simd.f32x8.load_slice(yv, r1 + j) }
+                            let a2 = if kb == 0u64 { std.simd.f32x8.splat(b2) } else { std.simd.f32x8.load_slice(yv, r2 + j) }
+                            let a3 = if kb == 0u64 { std.simd.f32x8.splat(b3) } else { std.simd.f32x8.load_slice(yv, r3 + j) }
+                            let a0h = if kb == 0u64 { std.simd.f32x8.splat(b0) } else { std.simd.f32x8.load_slice(yv, r0 + j + 8u64) }
+                            let a1h = if kb == 0u64 { std.simd.f32x8.splat(b1) } else { std.simd.f32x8.load_slice(yv, r1 + j + 8u64) }
+                            let a2h = if kb == 0u64 { std.simd.f32x8.splat(b2) } else { std.simd.f32x8.load_slice(yv, r2 + j + 8u64) }
+                            let a3h = if kb == 0u64 { std.simd.f32x8.splat(b3) } else { std.simd.f32x8.load_slice(yv, r3 + j + 8u64) }
+                            let c = kb
+                            while c < kend {
+                                let xl = std.simd.f32x8.load_slice(xv, xbase + c * s + j)
+                                let xh = std.simd.f32x8.load_slice(xv, xbase + c * s + j + 8u64)
+                                let m0 = std.simd.f32x8.splat(wv[w0base + c])
+                                let m1 = std.simd.f32x8.splat(wv[w1base + c])
+                                let m2 = std.simd.f32x8.splat(wv[w2base + c])
+                                let m3 = std.simd.f32x8.splat(wv[w3base + c])
+                                a0 = std.simd.f32x8.fma(xl, m0, a0)
+                                a1 = std.simd.f32x8.fma(xl, m1, a1)
+                                a2 = std.simd.f32x8.fma(xl, m2, a2)
+                                a3 = std.simd.f32x8.fma(xl, m3, a3)
+                                a0h = std.simd.f32x8.fma(xh, m0, a0h)
+                                a1h = std.simd.f32x8.fma(xh, m1, a1h)
+                                a2h = std.simd.f32x8.fma(xh, m2, a2h)
+                                a3h = std.simd.f32x8.fma(xh, m3, a3h)
+                                c += 1u64
+                            }
+                            std.simd.f32x8.store_slice(a0, mut yv, r0 + j)
+                            std.simd.f32x8.store_slice(a1, mut yv, r1 + j)
+                            std.simd.f32x8.store_slice(a2, mut yv, r2 + j)
+                            std.simd.f32x8.store_slice(a3, mut yv, r3 + j)
+                            std.simd.f32x8.store_slice(a0h, mut yv, r0 + j + 8u64)
+                            std.simd.f32x8.store_slice(a1h, mut yv, r1 + j + 8u64)
+                            std.simd.f32x8.store_slice(a2h, mut yv, r2 + j + 8u64)
+                            std.simd.f32x8.store_slice(a3h, mut yv, r3 + j + 8u64)
+                            j += 16u64
+                        }
+                        while jend - j >= 8u64 {
+                            let a0 = if kb == 0u64 { std.simd.f32x8.splat(b0) } else { std.simd.f32x8.load_slice(yv, r0 + j) }
+                            let a1 = if kb == 0u64 { std.simd.f32x8.splat(b1) } else { std.simd.f32x8.load_slice(yv, r1 + j) }
+                            let a2 = if kb == 0u64 { std.simd.f32x8.splat(b2) } else { std.simd.f32x8.load_slice(yv, r2 + j) }
+                            let a3 = if kb == 0u64 { std.simd.f32x8.splat(b3) } else { std.simd.f32x8.load_slice(yv, r3 + j) }
+                            let c = kb
+                            while c < kend {
+                                let xvv = std.simd.f32x8.load_slice(xv, xbase + c * s + j)
+                                a0 = std.simd.f32x8.fma(xvv, std.simd.f32x8.splat(wv[w0base + c]), a0)
+                                a1 = std.simd.f32x8.fma(xvv, std.simd.f32x8.splat(wv[w1base + c]), a1)
+                                a2 = std.simd.f32x8.fma(xvv, std.simd.f32x8.splat(wv[w2base + c]), a2)
+                                a3 = std.simd.f32x8.fma(xvv, std.simd.f32x8.splat(wv[w3base + c]), a3)
+                                c += 1u64
+                            }
+                            std.simd.f32x8.store_slice(a0, mut yv, r0 + j)
+                            std.simd.f32x8.store_slice(a1, mut yv, r1 + j)
+                            std.simd.f32x8.store_slice(a2, mut yv, r2 + j)
+                            std.simd.f32x8.store_slice(a3, mut yv, r3 + j)
+                            j += 8u64
+                        }
+                        while j < jend {
+                            let a0 = if kb == 0u64 { b0 } else { yv[r0 + j] }
+                            let a1 = if kb == 0u64 { b1 } else { yv[r1 + j] }
+                            let a2 = if kb == 0u64 { b2 } else { yv[r2 + j] }
+                            let a3 = if kb == 0u64 { b3 } else { yv[r3 + j] }
+                            let c = kb
+                            while c < kend {
+                                let xvv = xv[xbase + c * s + j]
+                                a0 += xvv * wv[w0base + c]
+                                a1 += xvv * wv[w1base + c]
+                                a2 += xvv * wv[w2base + c]
+                                a3 += xvv * wv[w3base + c]
+                                c += 1u64
+                            }
+                            yv[r0 + j] = a0
+                            yv[r1 + j] = a1
+                            yv[r2 + j] = a2
+                            yv[r3 + j] = a3
+                            j += 1u64
+                        }
+                        oc += 4u64
+                    }
+                    // Remainder output channels.
+                    let oc2 = oc
+                    while oc2 < cout_g {
+                        let r0 = obase + oc2 * s
+                        let b0 = if bias.len() == 0u64 { 0.0f32 } else { bias[gi * cout_g + oc2] }
+                        let w0base = wbase + oc2 * cin_g
+                        let j = jc
+                        while j < jend {
+                            let a0 = if kb == 0u64 { b0 } else { yv[r0 + j] }
+                            let c = kb
+                            while c < kend {
+                                a0 += xv[xbase + c * s + j] * wv[w0base + c]
+                                c += 1u64
+                            }
+                            yv[r0 + j] = a0
+                            j += 1u64
+                        }
+                        oc2 += 1u64
+                    }
+                    kb += kblock
+                }
+                jc += ntile
+            }
+            gi += 1u64
+        }
+        ni += 1u64
+    }
+}
+
+fn conv_depthwise(
+    xv: [f32], wv: [f32], bias: [f32], mut yv: [f32],
+    n: u64, c: u64, h: u64, wd: u64, kh: u64, kw: u64, oh: u64, ow: u64, spec: ConvSpec,
+) {
+    let sh = spec.sh
+    let sw = spec.sw
+    let dh = spec.dh
+    let dw = spec.dw
+    let pt = spec.pt
+    let pl = spec.pl
+    let ox_lo_i = if pl > 0i64 { (pl + sw.to_i64() - 1i64) / sw.to_i64() } else { 0i64 }
+    let last_kw_off = ((kw - 1u64) * dw).to_i64()
+    let ox_hi_i = (wd.to_i64() - 1i64 + pl - last_kw_off) / sw.to_i64() + 1i64
+    let ix_lo = max_i64(0i64, min_i64(ow.to_i64(), ox_lo_i)).to_u64()
+    let ix_hi = max_i64(0i64, min_i64(ow.to_i64(), ox_hi_i)).to_u64()
+    let hi2 = if ix_hi > ix_lo { ix_hi } else { ix_lo }
+    let vectorized = (sw == 1u64 || sw == 2u64) && hi2 > ix_lo
+    let vec_end = if vectorized { ix_lo + ((hi2 - ix_lo) / 8u64) * 8u64 } else { 0u64 }
+    let ni = 0u64
+    while ni < n {
+        let ch = 0u64
+        while ch < c {
+            let yb = (ni * c + ch) * oh * ow
+            let xb = (ni * c + ch) * h * wd
+            let wb = ch * kh * kw
+            let bv = if bias.len() == 0u64 { 0.0f32 } else { bias[ch] }
+            let oy = 0u64
+            while oy < oh {
+                let yrow = yb + oy * ow
+                if vectorized {
+                    let ox = ix_lo
+                    let sv = std.simd.f32x8.splat(bv)
+                    while ox + 8u64 <= hi2 {
+                        let acc = sv
+                        let khi = 0u64
+                        while khi < kh {
+                            let iy = oy.to_i64() * sh.to_i64() + (khi * dh).to_i64() - pt
+                            if iy >= 0i64 && iy < h.to_i64() {
+                                let xrow = xb + iy.to_u64() * wd
+                                let kwi = 0u64
+                                while kwi < kw {
+                                    let ix0 = ox.to_i64() * sw.to_i64() + (kwi * dw).to_i64() - pl
+                                    let bx = xrow + ix0.to_u64()
+                                    let xv8 = if sw == 1u64 { std.simd.f32x8.load_slice(xv, bx) }
+                                        else { std.simd.f32x8.from_array([xv[bx], xv[bx + 2u64], xv[bx + 4u64], xv[bx + 6u64], xv[bx + 8u64], xv[bx + 10u64], xv[bx + 12u64], xv[bx + 14u64]]) }
+                                    acc = std.simd.f32x8.fma(xv8, std.simd.f32x8.splat(wv[wb + khi * kw + kwi]), acc)
+                                    kwi += 1u64
+                                }
+                            }
+                            khi += 1u64
+                        }
+                        std.simd.f32x8.store_slice(acc, mut yv, yrow + ox)
+                        ox += 8u64
+                    }
+                }
+                // Left unvectorised columns.
+                if !vectorized || ix_lo > 0u64 {
+                    let left_end = if vectorized { ix_lo } else { 0u64 }
+                    let ox1 = 0u64
+                    while ox1 < left_end {
+                        let acc = bv
+                        let khi = 0u64
+                        while khi < kh {
+                            let iy = oy.to_i64() * sh.to_i64() + (khi * dh).to_i64() - pt
+                            if iy >= 0i64 && iy < h.to_i64() {
+                                let xrow = xb + iy.to_u64() * wd
+                                let kwi = 0u64
+                                while kwi < kw {
+                                    let ix = ox1.to_i64() * sw.to_i64() + (kwi * dw).to_i64() - pl
+                                    if ix >= 0i64 && ix < wd.to_i64() {
+                                        acc += xv[xrow + ix.to_u64()] * wv[wb + khi * kw + kwi]
+                                    }
+                                    kwi += 1u64
+                                }
+                            }
+                            khi += 1u64
+                        }
+                        yv[yrow + ox1] = acc
+                        ox1 += 1u64
+                    }
+                }
+                let right_start = if vectorized { vec_end } else { 0u64 }
+                let ox2 = right_start
+                while ox2 < ow {
+                    let acc = bv
+                    let khi = 0u64
+                    while khi < kh {
+                        let iy = oy.to_i64() * sh.to_i64() + (khi * dh).to_i64() - pt
+                        if iy >= 0i64 && iy < h.to_i64() {
+                            let xrow = xb + iy.to_u64() * wd
+                            let kwi = 0u64
+                            while kwi < kw {
+                                let ix = ox2.to_i64() * sw.to_i64() + (kwi * dw).to_i64() - pl
+                                if ix >= 0i64 && ix < wd.to_i64() {
+                                    acc += xv[xrow + ix.to_u64()] * wv[wb + khi * kw + kwi]
+                                }
+                                kwi += 1u64
+                            }
+                        }
+                        khi += 1u64
+                    }
+                    yv[yrow + ox2] = acc
+                    ox2 += 1u64
+                }
+                oy += 1u64
+            }
+            ch += 1u64
+        }
+        ni += 1u64
+    }
+}
+
+fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+// Output-stationary 2D convolution. Runs of 8 output columns keep four
+// output channels in SIMD registers across the whole reduction.
+fn conv_generic(
+    xv: [f32], wv: [f32], bias: [f32], mut yv: [f32],
+    n: u64, cin: u64, cout: u64, h: u64, wd: u64, kh: u64, kw: u64, oh: u64, ow: u64, spec: ConvSpec,
+) {
+    let g = spec.group
+    let cin_g = cin / g
+    let cout_g = cout / g
+    let sh = spec.sh
+    let sw = spec.sw
+    let dh = spec.dh
+    let dw = spec.dw
+    let ox_lo_i = ceil_div_i64(spec.pl, sw.to_i64())
+    let ox_hi_i = floor_div_i64(wd.to_i64() - 1i64 + spec.pl - ((kw - 1u64) * dw).to_i64(), sw.to_i64()) + 1i64
+    let mut_ix_lo = max_i64(0i64, min_i64(ow.to_i64(), ox_lo_i))
+    let mut_ix_hi = max_i64(0i64, min_i64(ow.to_i64(), ox_hi_i))
+    if mut_ix_hi < mut_ix_lo { mut_ix_hi = mut_ix_lo }
+    let ix_lo = mut_ix_lo.to_u64()
+    let ix_hi = mut_ix_hi.to_u64()
+    let vectorized = (sw == 1u64 || sw == 2u64) && ix_hi > ix_lo
+    let vec_end = if vectorized { ix_lo + ((ix_hi - ix_lo) / 8u64) * 8u64 } else { 0u64 }
+    let ni = 0u64
+    while ni < n {
+        let gi = 0u64
+        while gi < g {
+            let ocl = 0u64
+            while ocl + 4u64 <= cout_g {
+                let oc0 = gi * cout_g + ocl
+                let w0b = (oc0 + 0u64) * cin_g * kh * kw
+                let w1b = (oc0 + 1u64) * cin_g * kh * kw
+                let w2b = (oc0 + 2u64) * cin_g * kh * kw
+                let w3b = (oc0 + 3u64) * cin_g * kh * kw
+                let b0 = if bias.len() == 0u64 { 0.0f32 } else { bias[oc0] }
+                let b1 = if bias.len() == 0u64 { 0.0f32 } else { bias[oc0 + 1u64] }
+                let b2 = if bias.len() == 0u64 { 0.0f32 } else { bias[oc0 + 2u64] }
+                let b3 = if bias.len() == 0u64 { 0.0f32 } else { bias[oc0 + 3u64] }
+                let plane = oh * ow
+                let y0b = (ni * cout + oc0) * plane
+                let oy = 0u64
+                while oy < oh {
+                    let y0 = y0b + oy * ow
+                    // Vector interior for stride 1.
+                    if sw == 1u64 && ix_hi > ix_lo {
+                        let ox = ix_lo
+                        while ox + 8u64 <= ix_hi {
+                            let a0 = std.simd.f32x8.splat(b0)
+                            let a1 = std.simd.f32x8.splat(b1)
+                            let a2 = std.simd.f32x8.splat(b2)
+                            let a3 = std.simd.f32x8.splat(b3)
+                            let icl = 0u64
+                            while icl < cin_g {
+                                let ic = gi * cin_g + icl
+                                let xb = (ni * cin + ic) * h * wd
+                                let kbase = icl * kh * kw
+                                let khi = 0u64
+                                while khi < kh {
+                                    let iy = oy.to_i64() * sh.to_i64() + (khi * dh).to_i64() - spec.pt
+                                    if iy >= 0i64 && iy < h.to_i64() {
+                                        let xrow = xb + iy.to_u64() * wd
+                                        let kwi = 0u64
+                                        while kwi < kw {
+                                            let k = kbase + khi * kw + kwi
+                                            let xv8 = std.simd.f32x8.load_slice(xv, xrow + (ox.to_i64() + (kwi * dw).to_i64() - spec.pl).to_u64())
+                                            a0 = std.simd.f32x8.fma(xv8, std.simd.f32x8.splat(wv[w0b + k]), a0)
+                                            a1 = std.simd.f32x8.fma(xv8, std.simd.f32x8.splat(wv[w1b + k]), a1)
+                                            a2 = std.simd.f32x8.fma(xv8, std.simd.f32x8.splat(wv[w2b + k]), a2)
+                                            a3 = std.simd.f32x8.fma(xv8, std.simd.f32x8.splat(wv[w3b + k]), a3)
+                                            kwi += 1u64
+                                        }
+                                    }
+                                    khi += 1u64
+                                }
+                                icl += 1u64
+                            }
+                            std.simd.f32x8.store_slice(a0, mut yv, y0 + ox)
+                            std.simd.f32x8.store_slice(a1, mut yv, y0 + plane + ox)
+                            std.simd.f32x8.store_slice(a2, mut yv, y0 + 2u64 * plane + ox)
+                            std.simd.f32x8.store_slice(a3, mut yv, y0 + 3u64 * plane + ox)
+                            ox += 8u64
+                        }
+                    }
+                    if sw == 2u64 && ix_hi > ix_lo {
+                        let ox = ix_lo
+                        while ox + 8u64 <= ix_hi {
+                            let a0 = std.simd.f32x8.splat(b0)
+                            let a1 = std.simd.f32x8.splat(b1)
+                            let a2 = std.simd.f32x8.splat(b2)
+                            let a3 = std.simd.f32x8.splat(b3)
+                            let icl = 0u64
+                            while icl < cin_g {
+                                let ic = gi * cin_g + icl
+                                let xb = (ni * cin + ic) * h * wd
+                                let kbase = icl * kh * kw
+                                let khi = 0u64
+                                while khi < kh {
+                                    let iy = oy.to_i64() * sh.to_i64() + (khi * dh).to_i64() - spec.pt
+                                    if iy >= 0i64 && iy < h.to_i64() {
+                                        let xrow = xb + iy.to_u64() * wd
+                                        let kwi = 0u64
+                                        while kwi < kw {
+                                            let bx = xrow + (ox.to_i64() * 2i64 + (kwi * dw).to_i64() - spec.pl).to_u64()
+                                            let xv8 = std.simd.f32x8.from_array([xv[bx], xv[bx + 2u64], xv[bx + 4u64], xv[bx + 6u64], xv[bx + 8u64], xv[bx + 10u64], xv[bx + 12u64], xv[bx + 14u64]])
+                                            let k = kbase + khi * kw + kwi
+                                            a0 = std.simd.f32x8.fma(xv8, std.simd.f32x8.splat(wv[w0b + k]), a0)
+                                            a1 = std.simd.f32x8.fma(xv8, std.simd.f32x8.splat(wv[w1b + k]), a1)
+                                            a2 = std.simd.f32x8.fma(xv8, std.simd.f32x8.splat(wv[w2b + k]), a2)
+                                            a3 = std.simd.f32x8.fma(xv8, std.simd.f32x8.splat(wv[w3b + k]), a3)
+                                            kwi += 1u64
+                                        }
+                                    }
+                                    khi += 1u64
+                                }
+                                icl += 1u64
+                            }
+                            std.simd.f32x8.store_slice(a0, mut yv, y0 + ox)
+                            std.simd.f32x8.store_slice(a1, mut yv, y0 + plane + ox)
+                            std.simd.f32x8.store_slice(a2, mut yv, y0 + 2u64 * plane + ox)
+                            std.simd.f32x8.store_slice(a3, mut yv, y0 + 3u64 * plane + ox)
+                            ox += 8u64
+                        }
+                    }
+                    // Scalar columns: borders, vector tail, or stride != 1.
+                    let scalar_start = if sw == 1u64 && ix_hi > ix_lo { 0u64 } else { 0u64 }
+                    let ox2 = scalar_start
+                    while ox2 < ow {
+                        let skip = vectorized && ox2 >= ix_lo && ox2 < vec_end
+                        if !skip {
+                            let a0 = b0
+                            let a1 = b1
+                            let a2 = b2
+                            let a3 = b3
+                            let icl = 0u64
+                            while icl < cin_g {
+                                let ic = gi * cin_g + icl
+                                let xb = (ni * cin + ic) * h * wd
+                                let kbase = icl * kh * kw
+                                let khi = 0u64
+                                while khi < kh {
+                                    let iy = oy.to_i64() * sh.to_i64() + (khi * dh).to_i64() - spec.pt
+                                    if iy >= 0i64 && iy < h.to_i64() {
+                                        let xrow = xb + iy.to_u64() * wd
+                                        let kwi = 0u64
+                                        while kwi < kw {
+                                            let ix = ox2.to_i64() * sw.to_i64() + (kwi * dw).to_i64() - spec.pl
+                                            if ix >= 0i64 && ix < wd.to_i64() {
+                                                let xvv = xv[xrow + ix.to_u64()]
+                                                let k = kbase + khi * kw + kwi
+                                                a0 += xvv * wv[w0b + k]
+                                                a1 += xvv * wv[w1b + k]
+                                                a2 += xvv * wv[w2b + k]
+                                                a3 += xvv * wv[w3b + k]
+                                            }
+                                            kwi += 1u64
+                                        }
+                                    }
+                                    khi += 1u64
+                                }
+                                icl += 1u64
+                            }
+                            yv[y0 + ox2] = a0
+                            yv[y0 + plane + ox2] = a1
+                            yv[y0 + 2u64 * plane + ox2] = a2
+                            yv[y0 + 3u64 * plane + ox2] = a3
+                        }
+                        ox2 += 1u64
+                    }
+                    oy += 1u64
+                }
+                ocl += 4u64
+            }
+            // Remainder output channels (few): one channel at a time.
+            let ocl2 = ocl
+            while ocl2 < cout_g {
+                let oc = gi * cout_g + ocl2
+                let wb = oc * cin_g * kh * kw
+                let b0 = if bias.len() == 0u64 { 0.0f32 } else { bias[oc] }
+                let yb = (ni * cout + oc) * oh * ow
+                let oy = 0u64
+                while oy < oh {
+                    let ox = 0u64
+                    while ox < ow {
+                        let acc = b0
+                        let icl = 0u64
+                        while icl < cin_g {
+                            let ic = gi * cin_g + icl
+                            let xb = (ni * cin + ic) * h * wd
+                            let kbase = icl * kh * kw
+                            let khi = 0u64
+                            while khi < kh {
+                                let iy = oy.to_i64() * sh.to_i64() + (khi * dh).to_i64() - spec.pt
+                                if iy >= 0i64 && iy < h.to_i64() {
+                                    let xrow = xb + iy.to_u64() * wd
+                                    let kwi = 0u64
+                                    while kwi < kw {
+                                        let ix = ox.to_i64() * sw.to_i64() + (kwi * dw).to_i64() - spec.pl
+                                        if ix >= 0i64 && ix < wd.to_i64() {
+                                            acc += xv[xrow + ix.to_u64()] * wv[wb + kbase + khi * kw + kwi]
+                                        }
+                                        kwi += 1u64
+                                    }
+                                }
+                                khi += 1u64
+                            }
+                            icl += 1u64
+                        }
+                        yv[yb + oy * ow + ox] = acc
+                        ox += 1u64
+                    }
+                    oy += 1u64
+                }
+                ocl2 += 1u64
+            }
+            gi += 1u64
+        }
+        ni += 1u64
+    }
+}
+
+pub fn conv_transpose_f32(x: Tensor, w: Tensor, bias: Tensor, spec: ConvSpec) -> Tensor fails { RunError } {
+    if !(x.dtype is .F32) || !(w.dtype is .F32) { fail rerr("ConvTranspose expects float32 tensors") }
+    if x.shape.len() != 4u64 || w.shape.len() != 4u64 { fail rerr("ConvTranspose supports 2D NCHW only") }
+    let n = x.shape[0u64]
+    let cin = x.shape[1u64]
+    let h = x.shape[2u64]
+    let wd = x.shape[3u64]
+    let cout_g = w.shape[1u64]
+    let cout = cout_g * spec.group
+    let kh = w.shape[2u64]
+    let kw = w.shape[3u64]
+    if w.shape[0u64] != cin || spec.group != 1u64 {
+        fail rerr("ConvTranspose group mismatch or unsupported group")
+    }
+    let oh_i = ((h.to_i64() - 1i64) * spec.sh.to_i64() - spec.pt - spec.pb + (spec.dh * (kh - 1u64)).to_i64() + spec.opad_h.to_i64() + 1i64)
+    let ow_i = ((wd.to_i64() - 1i64) * spec.sw.to_i64() - spec.pl - spec.pr + (spec.dw * (kw - 1u64)).to_i64() + spec.opad_w.to_i64() + 1i64)
+    if oh_i <= 0i64 || ow_i <= 0i64 { fail rerr("ConvTranspose output dimension is not positive") }
+    let oh = oh_i.to_u64()
+    let ow = ow_i.to_u64()
+    let out = zeros_f32([n, cout, oh, ow])
+    let xv = x.f.view_of()
+    let wv = w.f.view_of()
+    let yv = out.f.view_of_mut()
+    let bv = bias.f.view_of()
+    if kh == 2u64 && kw == 2u64 && spec.sh == 2u64 && spec.sw == 2u64 && spec.pt == 0i64 && spec.pb == 0i64 && spec.pl == 0i64 && spec.pr == 0i64 && spec.dh == 1u64 && spec.dw == 1u64 && spec.opad_h == 0u64 && spec.opad_w == 0u64 {
+        conv_transpose_2x2(xv, wv, bv, mut yv, n, cin, cout, h, wd)
+        return out
+    }
+    let ni = 0u64
+    while ni < n {
+        let oc = 0u64
+        while oc < cout {
+            let yb = (ni * cout + oc) * oh * ow
+            let bb = if bv.len() == 0u64 { 0.0f32 } else { bv[oc] }
+            let q = 0u64
+            while q < oh * ow { yv[yb + q] = bb; q += 1u64 }
+            let ic = 0u64
+            while ic < cin {
+                let xb = (ni * cin + ic) * h * wd
+                let wb = (ic * cout_g + oc) * kh * kw
+                let khi = 0u64
+                while khi < kh {
+                    let kwi = 0u64
+                    while kwi < kw {
+                        let wgt = wv[wb + khi * kw + kwi]
+                        if wgt != 0.0f32 {
+                            let iy = 0u64
+                            while iy < h {
+                                let oy = iy.to_i64() * spec.sh.to_i64() + (khi * spec.dh).to_i64() - spec.pt
+                                if oy >= 0i64 && oy < oh.to_i64() {
+                                    let yrow = yb + oy.to_u64() * ow
+                                    let xrow = xb + iy * wd
+                                    let ix = 0u64
+                                    while ix < wd {
+                                        let ox = ix.to_i64() * spec.sw.to_i64() + (kwi * spec.dw).to_i64() - spec.pl
+                                        if ox >= 0i64 && ox < ow.to_i64() {
+                                            yv[yrow + ox.to_u64()] += xv[xrow + ix] * wgt
+                                        }
+                                        ix += 1u64
+                                    }
+                                }
+                                iy += 1u64
+                            }
+                        }
+                        kwi += 1u64
+                    }
+                    khi += 1u64
+                }
+                ic += 1u64
+            }
+            oc += 1u64
+        }
+        ni += 1u64
+    }
+    out
+}
+
+fn conv_transpose_2x2(xv: [f32], wv: [f32], bias: [f32], mut yv: [f32], n: u64, cin: u64, cout: u64, h: u64, w: u64) {
+    let oh = h * 2u64
+    let ow = w * 2u64
+    let ni = 0u64
+    while ni < n {
+        let oc = 0u64
+        while oc < cout {
+            let yb = (ni * cout + oc) * oh * ow
+            let bv = if bias.len() == 0u64 { 0.0f32 } else { bias[oc] }
+            let sv = std.simd.f32x8.splat(bv)
+            let iy = 0u64
+            while iy < h {
+                let row0 = yb + (iy * 2u64) * ow
+                let row1 = row0 + ow
+                let ix = 0u64
+                while ix + 8u64 <= w {
+                    let a00 = sv
+                    let a01 = sv
+                    let a10 = sv
+                    let a11 = sv
+                    let ic = 0u64
+                    while ic < cin {
+                        let xb = (ni * cin + ic) * h * w
+                        let x8 = std.simd.f32x8.load_slice(xv, xb + iy * w + ix)
+                        let wb = (ic * cout + oc) * 4u64
+                        a00 = std.simd.f32x8.fma(x8, std.simd.f32x8.splat(wv[wb + 0u64]), a00)
+                        a01 = std.simd.f32x8.fma(x8, std.simd.f32x8.splat(wv[wb + 1u64]), a01)
+                        a10 = std.simd.f32x8.fma(x8, std.simd.f32x8.splat(wv[wb + 2u64]), a10)
+                        a11 = std.simd.f32x8.fma(x8, std.simd.f32x8.splat(wv[wb + 3u64]), a11)
+                        ic += 1u64
+                    }
+                    let t00 = std.simd.f32x8.to_array(a00)
+                    let t01 = std.simd.f32x8.to_array(a01)
+                    let t10 = std.simd.f32x8.to_array(a10)
+                    let t11 = std.simd.f32x8.to_array(a11)
+                    let lane = 0u64
+                    while lane < 8u64 {
+                        let c0 = row0 + (ix + lane) * 2u64
+                        let c1 = row1 + (ix + lane) * 2u64
+                        yv[c0] = t00[lane]
+                        yv[c0 + 1u64] = t01[lane]
+                        yv[c1] = t10[lane]
+                        yv[c1 + 1u64] = t11[lane]
+                        lane += 1u64
+                    }
+                    ix += 8u64
+                }
+                while ix < w {
+                    let a00s = bv
+                    let a01s = bv
+                    let a10s = bv
+                    let a11s = bv
+                    let ic2 = 0u64
+                    while ic2 < cin {
+                        let xb2 = (ni * cin + ic2) * h * w
+                        let xvv = xv[xb2 + iy * w + ix]
+                        let wb2 = (ic2 * cout + oc) * 4u64
+                        a00s += xvv * wv[wb2 + 0u64]
+                        a01s += xvv * wv[wb2 + 1u64]
+                        a10s += xvv * wv[wb2 + 2u64]
+                        a11s += xvv * wv[wb2 + 3u64]
+                        ic2 += 1u64
+                    }
+                    let c0 = row0 + ix * 2u64
+                    let c1 = row1 + ix * 2u64
+                    yv[c0] = a00s
+                    yv[c0 + 1u64] = a01s
+                    yv[c1] = a10s
+                    yv[c1 + 1u64] = a11s
+                    ix += 1u64
+                }
+                iy += 1u64
+            }
+            oc += 1u64
+        }
+        ni += 1u64
+    }
+}
+
+fn conv3x3_im2col(
+    xv: [f32], wv: [f32], bias: [f32], mut yv: [f32],
+    n: u64, cin: u64, cout: u64, h: u64, wd: u64, oh: u64, ow: u64, spec: ConvSpec,
+) {
+    let kdim = cin * 9u64
+    let bbuf: Vec<f32> = Vec.filled(kdim * ow, 0.0f32)
+    let bv = bbuf.view_of_mut()
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let ni = 0u64
+    while ni < n {
+        let oy = 0u64
+        while oy < oh {
+            // Zero the row's im2col columns.
+            let zn = kdim * ow
+            let zi = 0u64
+            while zn - zi >= 8u64 { std.simd.f32x8.store_slice(zero, mut bv, zi); zi += 8u64 }
+            while zi < zn { bv[zi] = 0.0f32; zi += 1u64 }
+            let ic = 0u64
+            while ic < cin {
+                let xb = (ni * cin + ic) * h * wd
+                let khi = 0u64
+                while khi < 3u64 {
+                    let iy = oy.to_i64() + khi.to_i64() - spec.pt
+                    if iy >= 0i64 && iy < h.to_i64() {
+                        let xrow = xb + iy.to_u64() * wd
+                        let kwi = 0u64
+                        while kwi < 3u64 {
+                            let off = kwi.to_i64() - spec.pl
+                            let s_i = if off < 0i64 { 0i64 - off } else { 0i64 }
+                            let e_i = min_i64(ow.to_i64(), wd.to_i64() - off)
+                            if e_i > s_i {
+                                let brow = (ic * 9u64 + khi * 3u64 + kwi) * ow
+                                let os = s_i.to_u64()
+                                let oe = e_i.to_u64()
+                                let src0 = xrow + (os.to_i64() + off).to_u64()
+                                let j = 0u64
+                                while oe - os - j >= 8u64 {
+                                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(xv, src0 + j), mut bv, brow + os + j)
+                                    j += 8u64
+                                }
+                                while j < oe - os {
+                                    bv[brow + os + j] = xv[src0 + j]
+                                    j += 1u64
+                                }
+                            }
+                            kwi += 1u64
+                        }
+                    }
+                    khi += 1u64
+                }
+                ic += 1u64
+            }
+            // GEMM: Y[cout, ow] = W[cout, kdim] * B[kdim, ow] + bias.
+            let oc = 0u64
+            while oc + 4u64 <= cout {
+                let y0 = ((ni * cout + oc) * oh + oy) * ow
+                let y1 = y0 + oh * ow
+                let y2 = y1 + oh * ow
+                let y3 = y2 + oh * ow
+                let w0b = (oc + 0u64) * kdim
+                let w1b = (oc + 1u64) * kdim
+                let w2b = (oc + 2u64) * kdim
+                let w3b = (oc + 3u64) * kdim
+                let b0 = if bias.len() == 0u64 { 0.0f32 } else { bias[oc] }
+                let b1 = if bias.len() == 0u64 { 0.0f32 } else { bias[oc + 1u64] }
+                let b2 = if bias.len() == 0u64 { 0.0f32 } else { bias[oc + 2u64] }
+                let b3 = if bias.len() == 0u64 { 0.0f32 } else { bias[oc + 3u64] }
+                let j = 0u64
+                while ow - j >= 16u64 {
+                    let a0 = std.simd.f32x8.splat(b0)
+                    let a1 = std.simd.f32x8.splat(b1)
+                    let a2 = std.simd.f32x8.splat(b2)
+                    let a3 = std.simd.f32x8.splat(b3)
+                    let a0h = std.simd.f32x8.splat(b0)
+                    let a1h = std.simd.f32x8.splat(b1)
+                    let a2h = std.simd.f32x8.splat(b2)
+                    let a3h = std.simd.f32x8.splat(b3)
+                    let k = 0u64
+                    while k < kdim {
+                        let blo = std.simd.f32x8.load_slice(bv, k * ow + j)
+                        let bhi = std.simd.f32x8.load_slice(bv, k * ow + j + 8u64)
+                        let m0 = std.simd.f32x8.splat(wv[w0b + k])
+                        let m1 = std.simd.f32x8.splat(wv[w1b + k])
+                        let m2 = std.simd.f32x8.splat(wv[w2b + k])
+                        let m3 = std.simd.f32x8.splat(wv[w3b + k])
+                        a0 = std.simd.f32x8.fma(blo, m0, a0)
+                        a1 = std.simd.f32x8.fma(blo, m1, a1)
+                        a2 = std.simd.f32x8.fma(blo, m2, a2)
+                        a3 = std.simd.f32x8.fma(blo, m3, a3)
+                        a0h = std.simd.f32x8.fma(bhi, m0, a0h)
+                        a1h = std.simd.f32x8.fma(bhi, m1, a1h)
+                        a2h = std.simd.f32x8.fma(bhi, m2, a2h)
+                        a3h = std.simd.f32x8.fma(bhi, m3, a3h)
+                        k += 1u64
+                    }
+                    std.simd.f32x8.store_slice(a0, mut yv, y0 + j)
+                    std.simd.f32x8.store_slice(a1, mut yv, y1 + j)
+                    std.simd.f32x8.store_slice(a2, mut yv, y2 + j)
+                    std.simd.f32x8.store_slice(a3, mut yv, y3 + j)
+                    std.simd.f32x8.store_slice(a0h, mut yv, y0 + j + 8u64)
+                    std.simd.f32x8.store_slice(a1h, mut yv, y1 + j + 8u64)
+                    std.simd.f32x8.store_slice(a2h, mut yv, y2 + j + 8u64)
+                    std.simd.f32x8.store_slice(a3h, mut yv, y3 + j + 8u64)
+                    j += 16u64
+                }
+                while ow - j >= 8u64 {
+                    let a0 = std.simd.f32x8.splat(b0)
+                    let a1 = std.simd.f32x8.splat(b1)
+                    let a2 = std.simd.f32x8.splat(b2)
+                    let a3 = std.simd.f32x8.splat(b3)
+                    let k = 0u64
+                    while k < kdim {
+                        let bl = std.simd.f32x8.load_slice(bv, k * ow + j)
+                        a0 = std.simd.f32x8.fma(bl, std.simd.f32x8.splat(wv[w0b + k]), a0)
+                        a1 = std.simd.f32x8.fma(bl, std.simd.f32x8.splat(wv[w1b + k]), a1)
+                        a2 = std.simd.f32x8.fma(bl, std.simd.f32x8.splat(wv[w2b + k]), a2)
+                        a3 = std.simd.f32x8.fma(bl, std.simd.f32x8.splat(wv[w3b + k]), a3)
+                        k += 1u64
+                    }
+                    std.simd.f32x8.store_slice(a0, mut yv, y0 + j)
+                    std.simd.f32x8.store_slice(a1, mut yv, y1 + j)
+                    std.simd.f32x8.store_slice(a2, mut yv, y2 + j)
+                    std.simd.f32x8.store_slice(a3, mut yv, y3 + j)
+                    j += 8u64
+                }
+                while j < ow {
+                    let s0 = b0
+                    let s1 = b1
+                    let s2 = b2
+                    let s3 = b3
+                    let k2 = 0u64
+                    while k2 < kdim {
+                        let bvv = bv[k2 * ow + j]
+                        s0 += bvv * wv[w0b + k2]
+                        s1 += bvv * wv[w1b + k2]
+                        s2 += bvv * wv[w2b + k2]
+                        s3 += bvv * wv[w3b + k2]
+                        k2 += 1u64
+                    }
+                    yv[y0 + j] = s0
+                    yv[y1 + j] = s1
+                    yv[y2 + j] = s2
+                    yv[y3 + j] = s3
+                    j += 1u64
+                }
+                oc += 4u64
+            }
+            while oc < cout {
+                let yb2 = ((ni * cout + oc) * oh + oy) * ow
+                let wb2 = oc * kdim
+                let bb2 = if bias.len() == 0u64 { 0.0f32 } else { bias[oc] }
+                let j3 = 0u64
+                while j3 < ow {
+                    let acc = bb2
+                    let k3 = 0u64
+                    while k3 < kdim {
+                        acc += bv[k3 * ow + j3] * wv[wb2 + k3]
+                        k3 += 1u64
+                    }
+                    yv[yb2 + j3] = acc
+                    j3 += 1u64
+                }
+                oc += 1u64
+            }
+            oy += 1u64
+        }
+        ni += 1u64
+    }
+}

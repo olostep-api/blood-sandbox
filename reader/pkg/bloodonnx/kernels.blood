@@ -1,0 +1,746 @@
+namespace bloodonnx
+
+pub struct RunError {
+    pub message: str,
+}
+
+pub fn rerr(move m: str) -> RunError {
+    RunError { message: m }
+}
+
+fn min64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn max64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+// ---------------------------------------------------------------------------
+// Broadcasting helpers
+// ---------------------------------------------------------------------------
+
+fn broadcast_shape_2(a: [u64], b: [u64]) -> Vec<u64> fails { RunError } {
+    let ra = a.len()
+    let rb = b.len()
+    let r = max64(ra, rb)
+    let out: Vec<u64> = Vec.with_capacity(r)
+    let i = 0u64
+    while i < r {
+        let ia = if i + ra >= r { a[i + ra - r] } else { 1u64 }
+        let ib = if i + rb >= r { b[i + rb - r] } else { 1u64 }
+        if ia == ib { out.push(ia) }
+        else if ia == 1u64 { out.push(ib) }
+        else if ib == 1u64 { out.push(ia) }
+        else { fail rerr("shapes are not broadcastable") }
+        i += 1u64
+    }
+    out
+}
+
+/// Strides of `shape` broadcast to `out`; size-1 axes get stride 0.
+fn bstrides(shape: [u64], out: [u64]) -> Vec<u64> {
+    let r = out.len()
+    let st = strides_of(shape)
+    let bs: Vec<u64> = Vec.filled(r, 0u64)
+    let offset = r - shape.len()
+    let i = 0u64
+    while i < shape.len() {
+        if shape[i] == 1u64 { bs[offset + i] = 0u64 } else { bs[offset + i] = st[i] }
+        i += 1u64
+    }
+    bs
+}
+
+fn linear_offset(linear: u64, out_shape: [u64], in_strides: [u64]) -> u64 {
+    let rem = linear
+    let off = 0u64
+    let i = out_shape.len()
+    while i > 0u64 {
+        i -= 1u64
+        let d = out_shape[i]
+        let c = rem % d
+        rem /= d
+        off += c * in_strides[i]
+    }
+    off
+}
+
+/// The model's weights and what has been worked out so far. The weights are only borrowed:
+/// copying them for every run took much of the time.
+pub struct Values { pub weights: view Map<str, Tensor>, pub made: Map<str, Tensor> }
+
+pub fn Values.find(v: Values, name: str) -> Option<view Tensor> {
+    if v.made.get_view(name) is .Some(t) { return .Some(t) }
+    v.weights.get_view(name)
+}
+
+fn tensor_f32_of(values: Values, name: str) -> view Tensor fails { RunError } {
+    match values.find(name) {
+        .Some(t) => {
+            if !(t.dtype is .F32) { fail rerr("expected float tensor for $name") }
+            t
+        },
+        .None => fail rerr("missing value \"$name\""),
+    }
+}
+
+fn tensor_i64_of(values: Values, name: str) -> view Tensor fails { RunError } {
+    match values.find(name) {
+        .Some(t) => {
+            if !(t.dtype is .I64) { fail rerr("expected int64 tensor for $name") }
+            t
+        },
+        .None => fail rerr("missing value \"$name\""),
+    }
+}
+
+fn get_any(values: Values, name: str) -> view Tensor fails { RunError } {
+    match values.find(name) {
+        .Some(t) => t,
+        .None => fail rerr("missing value \"$name\""),
+    }
+}
+
+fn index_at(t: Tensor, idx: u64) -> i64 {
+    if t.dtype is .I64 {
+        if idx < t.i.len() { t.i[idx] } else { 0i64 }
+    } else {
+        if idx < t.f.len() { t.f[idx].to_i64() } else { 0i64 }
+    }
+}
+
+fn i64_vec(t: Tensor) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(max64(t.i.len(), t.f.len()))
+    if t.dtype is .I64 { for v in t.i { out.push(v) } }
+    else { for v in t.f { out.push(v.to_i64()) } }
+    out
+}
+
+fn f32_scale(t: Tensor, idx: u64) -> f32 {
+    if idx < t.f.len() { t.f[idx] } else { 0.0f32 }
+}
+
+// ---------------------------------------------------------------------------
+// Elementwise float32 ops: Add(0), Sub(1), Mul(2), Div(3)
+// ---------------------------------------------------------------------------
+
+const OP_ADD: u8 = 0u8
+const OP_SUB: u8 = 1u8
+const OP_MUL: u8 = 2u8
+const OP_DIV: u8 = 3u8
+
+fn scalar_bin(op: u8, a: f32, b: f32) -> f32 {
+    if op == OP_ADD { a + b }
+    else if op == OP_SUB { a - b }
+    else if op == OP_MUL { a * b }
+    else { a / b }
+}
+
+fn fill_same(op: u8, a: Tensor, b: Tensor, mut out: Tensor) {
+    let n = out.f.len()
+    let av = a.f.view_of()
+    let bv = b.f.view_of()
+    let yv = out.f.view_of_mut()
+    let j = 0u64
+    if op == OP_ADD {
+        while n - j >= 8u64 {
+            let v = std.simd.f32x8.load_slice(av, j) + std.simd.f32x8.load_slice(bv, j)
+            std.simd.f32x8.store_slice(v, mut yv, j)
+            j += 8u64
+        }
+        while j < n { yv[j] = av[j] + bv[j]; j += 1u64 }
+    } else if op == OP_MUL {
+        while n - j >= 8u64 {
+            let v = std.simd.f32x8.load_slice(av, j) * std.simd.f32x8.load_slice(bv, j)
+            std.simd.f32x8.store_slice(v, mut yv, j)
+            j += 8u64
+        }
+        while j < n { yv[j] = av[j] * bv[j]; j += 1u64 }
+    } else if op == OP_SUB {
+        while n - j >= 8u64 {
+            let v = std.simd.f32x8.load_slice(av, j) - std.simd.f32x8.load_slice(bv, j)
+            std.simd.f32x8.store_slice(v, mut yv, j)
+            j += 8u64
+        }
+        while j < n { yv[j] = av[j] - bv[j]; j += 1u64 }
+    } else {
+        while n - j >= 8u64 {
+            let v = std.simd.f32x8.load_slice(av, j) / std.simd.f32x8.load_slice(bv, j)
+            std.simd.f32x8.store_slice(v, mut yv, j)
+            j += 8u64
+        }
+        while j < n { yv[j] = av[j] / bv[j]; j += 1u64 }
+    }
+}
+
+fn fill_scalar_a(op: u8, sa: f32, b: Tensor, mut out: Tensor) {
+    let n = out.f.len()
+    let bv = b.f.view_of()
+    let yv = out.f.view_of_mut()
+    let j = 0u64
+    if op == OP_ADD {
+        let s = std.simd.f32x8.splat(sa)
+        while n - j >= 8u64 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(bv, j) + s, mut yv, j)
+            j += 8u64
+        }
+        while j < n { yv[j] = sa + bv[j]; j += 1u64 }
+    } else if op == OP_MUL {
+        let s = std.simd.f32x8.splat(sa)
+        while n - j >= 8u64 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(bv, j) * s, mut yv, j)
+            j += 8u64
+        }
+        while j < n { yv[j] = sa * bv[j]; j += 1u64 }
+    } else {
+        while j < n { yv[j] = scalar_bin(op, sa, bv[j]); j += 1u64 }
+    }
+}
+
+fn fill_scalar_b(op: u8, a: Tensor, sb: f32, mut out: Tensor) {
+    let n = out.f.len()
+    let av = a.f.view_of()
+    let yv = out.f.view_of_mut()
+    let j = 0u64
+    if op == OP_ADD {
+        let s = std.simd.f32x8.splat(sb)
+        while n - j >= 8u64 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(av, j) + s, mut yv, j)
+            j += 8u64
+        }
+        while j < n { yv[j] = av[j] + sb; j += 1u64 }
+    } else if op == OP_MUL {
+        let s = std.simd.f32x8.splat(sb)
+        while n - j >= 8u64 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(av, j) * s, mut yv, j)
+            j += 8u64
+        }
+        while j < n { yv[j] = av[j] * sb; j += 1u64 }
+    } else if op == OP_SUB {
+        let s = std.simd.f32x8.splat(sb)
+        while n - j >= 8u64 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(av, j) - s, mut yv, j)
+            j += 8u64
+        }
+        while j < n { yv[j] = av[j] - sb; j += 1u64 }
+    } else {
+        let s = std.simd.f32x8.splat(sb)
+        while n - j >= 8u64 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(av, j) / s, mut yv, j)
+            j += 8u64
+        }
+        while j < n { yv[j] = av[j] / sb; j += 1u64 }
+    }
+}
+
+/// Per-channel broadcast for NCHW tensors: `c` holds one scalar per channel.
+fn fill_channel(op: u8, tensor: Tensor, cvals: [f32], mut out: Tensor) {
+    let n = tensor.shape[0u64]
+    let c = tensor.shape[1u64]
+    let hw = tensor.shape[2u64] * tensor.shape[3u64]
+    let tv = tensor.f.view_of()
+    let yv = out.f.view_of_mut()
+    let i = 0u64
+    while i < n {
+        let ch = 0u64
+        while ch < c {
+            let s = cvals[ch]
+            let base = (i * c + ch) * hw
+            let j = 0u64
+            if op == OP_ADD {
+                let sv = std.simd.f32x8.splat(s)
+                while hw - j >= 8u64 {
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(tv, base + j) + sv, mut yv, base + j)
+                    j += 8u64
+                }
+                while j < hw { yv[base + j] = tv[base + j] + s; j += 1u64 }
+            } else if op == OP_MUL {
+                let sv = std.simd.f32x8.splat(s)
+                while hw - j >= 8u64 {
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(tv, base + j) * sv, mut yv, base + j)
+                    j += 8u64
+                }
+                while j < hw { yv[base + j] = tv[base + j] * s; j += 1u64 }
+            } else {
+                while j < hw { yv[base + j] = scalar_bin(op, tv[base + j], s); j += 1u64 }
+            }
+            ch += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn is_channel_vector(t: Tensor, out: Tensor) -> bool {
+    if !(t.dtype is .F32) || out.shape.len() != 4u64 { return false }
+    let c = out.shape[1u64]
+    if t.numel_of() != c { return false }
+    if t.shape.len() == 1u64 { return t.shape[0u64] == c }
+    if t.shape.len() == 3u64 { return t.shape[0u64] == c && t.shape[1u64] == 1u64 && t.shape[2u64] == 1u64 }
+    if t.shape.len() == 4u64 { return t.shape[0u64] == 1u64 && t.shape[1u64] == c && t.shape[2u64] == 1u64 && t.shape[3u64] == 1u64 }
+    false
+}
+
+fn is_last_axis_vector(t: Tensor, out: Tensor) -> bool {
+    if !(t.dtype is .F32) || out.shape.len() < 1u64 { return false }
+    if t.shape.len() != 1u64 { return false }
+    t.shape[0u64] == out.shape[out.shape.len() - 1u64] && out.numel_of() > t.numel_of()
+}
+
+fn fill_last_axis(op: u8, tensor: Tensor, vec: Tensor, mut out: Tensor) -> bool {
+    if op != OP_ADD && op != OP_MUL { return false }
+    let n = out.f.len()
+    let c = vec.shape[0u64]
+    if c == 0u64 { return false }
+    let tv = tensor.f.view_of()
+    let vv = vec.f.view_of()
+    let yv = out.f.view_of_mut()
+    let base = 0u64
+    while base < n {
+        let j = 0u64
+        if op == OP_ADD {
+            while c - j >= 8u64 {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(tv, base + j) + std.simd.f32x8.load_slice(vv, j), mut yv, base + j)
+                j += 8u64
+            }
+            while j < c { yv[base + j] = tv[base + j] + vv[j]; j += 1u64 }
+        } else {
+            while c - j >= 8u64 {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(tv, base + j) * std.simd.f32x8.load_slice(vv, j), mut yv, base + j)
+                j += 8u64
+            }
+            while j < c { yv[base + j] = tv[base + j] * vv[j]; j += 1u64 }
+        }
+        base += c
+    }
+    true
+}
+
+fn fill_broadcast_f32(op: u8, a: Tensor, b: Tensor, mut out: Tensor, shape: [u64]) {
+    let sa = bstrides(a.shape.view_of(), shape)
+    let sb = bstrides(b.shape.view_of(), shape)
+    let n = out.f.len()
+    let av = a.f.view_of()
+    let bv = b.f.view_of()
+    let yv = out.f.view_of_mut()
+    let linear = 0u64
+    while linear < n {
+        let oa = linear_offset(linear, shape, sa.view_of())
+        let ob = linear_offset(linear, shape, sb.view_of())
+        let xa = if av.len() == 1u64 { av[0] } else { av[oa] }
+        let xb = if bv.len() == 1u64 { bv[0] } else { bv[ob] }
+        yv[linear] = scalar_bin(op, xa, xb)
+        linear += 1u64
+    }
+}
+
+pub fn binary_f32(op: u8, a: Tensor, b: Tensor) -> Tensor fails { RunError } {
+    if !(a.dtype is .F32) || !(b.dtype is .F32) { fail rerr("binary op expects float32 tensors") }
+    let shape = if a.shape == b.shape { a.shape.clone() } else { broadcast_shape_2(a.shape.view_of(), b.shape.view_of())? }
+    let out = zeros_f32(shape.clone())
+    let n = out.f.len()
+    if n == 0u64 { return out }
+    if a.shape == b.shape {
+        fill_same(op, a, b, mut out)
+        return out
+    }
+    if a.numel_of() == 1u64 {
+        let sa = if a.f.len() > 0u64 { a.f[0] } else { 0.0f32 }
+        fill_scalar_a(op, sa, b, mut out)
+        return out
+    }
+    if b.numel_of() == 1u64 {
+        let sb = if b.f.len() > 0u64 { b.f[0] } else { 0.0f32 }
+        fill_scalar_b(op, a, sb, mut out)
+        return out
+    }
+    // Channel-wise constants [1,C,1,1] / [C] on a 4D NCHW activation.
+    if is_channel_vector(b, out) {
+        fill_channel(op, a, b.f.view_of(), mut out)
+        return out
+    }
+    if (op == OP_ADD || op == OP_MUL) && is_channel_vector(a, out) {
+        fill_channel(op, b, a.f.view_of(), mut out)
+        return out
+    }
+    if is_last_axis_vector(b, out) {
+        if fill_last_axis(op, a, b, mut out) { return out }
+    }
+    if (op == OP_ADD || op == OP_MUL) && is_last_axis_vector(a, out) {
+        if fill_last_axis(op, b, a, mut out) { return out }
+    }
+    // General broadcast path.
+    let out2 = zeros_f32(shape.clone())
+    fill_broadcast_f32(op, a, b, mut out2, shape.view_of())
+    return out2
+}
+
+pub fn make_out_like(shape: [u64], dtype: DType) -> Tensor {
+    if dtype is .F32 { zeros_f32(shape_vec(shape)) } else { zeros_i64(shape_vec(shape)) }
+}
+
+pub fn binary_i64(op: u8, a: Tensor, b: Tensor) -> Tensor fails { RunError } {
+    if !(a.dtype is .I64) || !(b.dtype is .I64) { fail rerr("int binary op expects int64 tensors") }
+    let shape = if a.shape == b.shape { a.shape.clone() } else { broadcast_shape_2(a.shape.view_of(), b.shape.view_of())? }
+    let out = zeros_i64(shape.clone())
+    let n = out.i.len()
+    let av = a.i.view_of()
+    let bv = b.i.view_of()
+    let yv = out.i.view_of_mut()
+    let linear = 0u64
+    if a.shape == b.shape {
+        while linear < n {
+            if op == OP_ADD { yv[linear] = av[linear] + bv[linear] }
+            else if op == OP_SUB { yv[linear] = av[linear] - bv[linear] }
+            else if op == OP_MUL { yv[linear] = av[linear] * bv[linear] }
+            else { yv[linear] = if bv[linear] == 0i64 { 0i64 } else { av[linear] / bv[linear] } }
+            linear += 1u64
+        }
+        return out
+    }
+    let sa = bstrides(a.shape.view_of(), shape.view_of())
+    let sb = bstrides(b.shape.view_of(), shape.view_of())
+    while linear < n {
+        let xa = if av.len() == 1u64 { av[0] } else { av[linear_offset(linear, shape.view_of(), sa.view_of())] }
+        let xb = if bv.len() == 1u64 { bv[0] } else { bv[linear_offset(linear, shape.view_of(), sb.view_of())] }
+        if op == OP_ADD { yv[linear] = xa + xb }
+        else if op == OP_SUB { yv[linear] = xa - xb }
+        else if op == OP_MUL { yv[linear] = xa * xb }
+        else { yv[linear] = if xb == 0i64 { 0i64 } else { xa / xb } }
+        linear += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unary float ops
+// ---------------------------------------------------------------------------
+
+pub fn relu_f32(x: Tensor) -> Tensor {
+    let out = zeros_f32(x.shape.clone())
+    let n = out.f.len()
+    let xv = x.f.view_of()
+    let yv = out.f.view_of_mut()
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let j = 0u64
+    while n - j >= 8u64 {
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(xv, j), zero), mut yv, j)
+        j += 8u64
+    }
+    while j < n { let v = xv[j]; yv[j] = if v < 0.0f32 { 0.0f32 } else { v }; j += 1u64 }
+    out
+}
+
+pub fn hard_swish_f32(x: Tensor) -> Tensor {
+    let out = zeros_f32(x.shape.clone())
+    let n = out.f.len()
+    let xv = x.f.view_of()
+    let yv = out.f.view_of_mut()
+    let one_sixth = std.simd.f32x8.splat(0.16666667f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let j = 0u64
+    while n - j >= 8u64 {
+        let v = std.simd.f32x8.load_slice(xv, j)
+        let gate = std.simd.f32x8.clamp(v * one_sixth + half, 0.0f32, 1.0f32)
+        std.simd.f32x8.store_slice(v * gate, mut yv, j)
+        j += 8u64
+    }
+    while j < n {
+        let v = xv[j]
+        let g = v * 0.16666667f32 + 0.5f32
+        let c = if g < 0.0f32 { 0.0f32 } else if g > 1.0f32 { 1.0f32 } else { g }
+        yv[j] = v * c
+        j += 1u64
+    }
+    out
+}
+
+pub fn hard_sigmoid_f32(x: Tensor, alpha: f32, beta: f32) -> Tensor {
+    let out = zeros_f32(x.shape.clone())
+    let n = out.f.len()
+    let xv = x.f.view_of()
+    let yv = out.f.view_of_mut()
+    let av = std.simd.f32x8.splat(alpha)
+    let bv = std.simd.f32x8.splat(beta)
+    let j = 0u64
+    while n - j >= 8u64 {
+        let v = std.simd.f32x8.load_slice(xv, j) * av + bv
+        std.simd.f32x8.store_slice(std.simd.f32x8.clamp(v, 0.0f32, 1.0f32), mut yv, j)
+        j += 8u64
+    }
+    while j < n {
+        let v = alpha * xv[j] + beta
+        yv[j] = if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+        j += 1u64
+    }
+    out
+}
+
+pub fn sigmoid_f32(x: Tensor) -> Tensor {
+    let out = zeros_f32(x.shape.clone())
+    let n = out.f.len()
+    let xv = x.f.view_of()
+    let yv = out.f.view_of_mut()
+    let j = 0u64
+    while j < n {
+        let v = xv[j]
+        yv[j] = 1.0f32 / (1.0f32 + std.f32.exp(0.0f32 - v))
+        j += 1u64
+    }
+    out
+}
+
+pub fn sqrt_f32(x: Tensor) -> Tensor {
+    let out = zeros_f32(x.shape.clone())
+    let n = out.f.len()
+    let xv = x.f.view_of()
+    let yv = out.f.view_of_mut()
+    let j = 0u64
+    while n - j >= 8u64 {
+        std.simd.f32x8.store_slice(std.simd.f32x8.sqrt(std.simd.f32x8.load_slice(xv, j)), mut yv, j)
+        j += 8u64
+    }
+    while j < n { yv[j] = std.f32.sqrt(xv[j]); j += 1u64 }
+    out
+}
+
+pub fn pow_f32_scalar(x: Tensor, e: f32) -> Tensor {
+    let out = zeros_f32(x.shape.clone())
+    let n = out.f.len()
+    let xv = x.f.view_of()
+    let yv = out.f.view_of_mut()
+    let j = 0u64
+    if e == 2.0f32 {
+        while n - j >= 8u64 {
+            let v = std.simd.f32x8.load_slice(xv, j)
+            std.simd.f32x8.store_slice(v * v, mut yv, j)
+            j += 8u64
+        }
+        while j < n { yv[j] = xv[j] * xv[j]; j += 1u64 }
+    } else {
+        while j < n { yv[j] = std.f32.pow(xv[j], e); j += 1u64 }
+    }
+    out
+}
+
+pub fn pow_f32_tensor(a: Tensor, b: Tensor) -> Tensor fails { RunError } {
+    if !(b.dtype is .F32) { fail rerr("Pow exponent must be float32") }
+    if b.numel_of() == 1u64 {
+        let e = if b.f.len() > 0u64 { b.f[0] } else { 1.0f32 }
+        return pow_f32_scalar(a, e)
+    }
+    let shape = broadcast_shape_2(a.shape.view_of(), b.shape.view_of())?
+    let out = zeros_f32(shape.clone())
+    let sa = bstrides(a.shape.view_of(), shape.view_of())
+    let sb = bstrides(b.shape.view_of(), shape.view_of())
+    let n = out.f.len()
+    let av = a.f.view_of()
+    let bv = b.f.view_of()
+    let yv = out.f.view_of_mut()
+    let linear = 0u64
+    while linear < n {
+        let xa = if av.len() == 1u64 { av[0] } else { av[linear_offset(linear, shape.view_of(), sa.view_of())] }
+        let xb = if bv.len() == 1u64 { bv[0] } else { bv[linear_offset(linear, shape.view_of(), sb.view_of())] }
+        yv[linear] = std.f32.pow(xa, xb)
+        linear += 1u64
+    }
+    out
+}
+
+pub fn identity_copy(x: Tensor) -> Tensor {
+    if x.dtype is .F32 {
+        let out = zeros_f32(x.shape.clone())
+        let n = out.f.len()
+        let xv = x.f.view_of()
+        let yv = out.f.view_of_mut()
+        let j = 0u64
+        while j < n { yv[j] = xv[j]; j += 1u64 }
+        out
+    } else {
+        let out = zeros_i64(x.shape.clone())
+        let n = out.i.len()
+        let xv = x.i.view_of()
+        let yv = out.i.view_of_mut()
+        let j = 0u64
+        while j < n { yv[j] = xv[j]; j += 1u64 }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BatchNormalization (inference)
+// ---------------------------------------------------------------------------
+
+pub fn batch_norm_f32(x: Tensor, scale: Tensor, bias: Tensor, mean: Tensor, var: Tensor, eps: f32) -> Tensor fails { RunError } {
+    if !(x.dtype is .F32) || !(scale.dtype is .F32) || !(bias.dtype is .F32) || !(mean.dtype is .F32) || !(var.dtype is .F32) {
+        fail rerr("BatchNormalization expects float32 tensors")
+    }
+    let c = x.shape[1u64]
+    let n = x.shape[0u64]
+    let hw = x.shape[2u64] * x.shape[3u64]
+    let out = zeros_f32(x.shape.clone())
+    let xv = x.f.view_of()
+    let sv = scale.f.view_of()
+    let bv = bias.f.view_of()
+    let mv = mean.f.view_of()
+    let vv = var.f.view_of()
+    let yv = out.f.view_of_mut()
+    let i = 0u64
+    while i < n {
+        let ch = 0u64
+        while ch < c {
+            let a = sv[ch] / std.f32.sqrt(vv[ch] + eps)
+            let b = bv[ch] - mv[ch] * a
+            let base = (i * c + ch) * hw
+            let j = 0u64
+            let av = std.simd.f32x8.splat(a)
+            let bvv = std.simd.f32x8.splat(b)
+            while hw - j >= 8u64 {
+                let v = std.simd.f32x8.load_slice(xv, base + j)
+                std.simd.f32x8.store_slice(v * av + bvv, mut yv, base + j)
+                j += 8u64
+            }
+            while j < hw { yv[base + j] = xv[base + j] * a + b; j += 1u64 }
+            ch += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pools
+// ---------------------------------------------------------------------------
+
+pub fn global_avg_pool_f32(x: Tensor) -> Tensor fails { RunError } {
+    if x.shape.len() != 4u64 { fail rerr("GlobalAveragePool expects 4D input") }
+    let n = x.shape[0u64]
+    let c = x.shape[1u64]
+    let hw = x.shape[2u64] * x.shape[3u64]
+    let out = zeros_f32([n, c, 1u64, 1u64])
+    let xv = x.f.view_of()
+    let yv = out.f.view_of_mut()
+    let i = 0u64
+    while i < n * c {
+        let base = i * hw
+        let acc = 0.0f32
+        let j = 0u64
+        while j < hw { acc += xv[base + j]; j += 1u64 }
+        yv[i] = acc / hw.to_f32()
+        i += 1u64
+    }
+    out
+}
+
+pub struct PoolSpec {
+    pub kh: u64,
+    pub kw: u64,
+    pub sh: u64,
+    pub sw: u64,
+    pub pt: i64,
+    pub pb: i64,
+    pub pl: i64,
+    pub pr: i64,
+    pub include_pad: bool,
+    pub ceil_mode: bool,
+}
+
+fn pool_out_dim(inp: u64, k: u64, s: u64, p0: u64, p1: u64, ceil_mode: bool) -> u64 {
+    let num = inp + p0 + p1 - k
+    let d = if ceil_mode { (num + s - 1u64) / s + 1u64 } else { num / s + 1u64 }
+    d
+}
+
+pub fn avg_pool_f32(x: Tensor, spec: PoolSpec) -> Tensor fails { RunError } {
+    if x.shape.len() != 4u64 { fail rerr("AveragePool expects 4D input") }
+    let n = x.shape[0u64]
+    let c = x.shape[1u64]
+    let h = x.shape[2u64]
+    let w = x.shape[3u64]
+    let pt = if spec.pt > 0i64 { spec.pt.to_u64() } else { 0u64 }
+    let pb = if spec.pb > 0i64 { spec.pb.to_u64() } else { 0u64 }
+    let pl = if spec.pl > 0i64 { spec.pl.to_u64() } else { 0u64 }
+    let pr = if spec.pr > 0i64 { spec.pr.to_u64() } else { 0u64 }
+    let oh = pool_out_dim(h, spec.kh, spec.sh, pt, pb, spec.ceil_mode)
+    let ow = pool_out_dim(w, spec.kw, spec.sw, pl, pr, spec.ceil_mode)
+    let out = zeros_f32([n, c, oh, ow])
+    let xv = x.f.view_of()
+    let yv = out.f.view_of_mut()
+    let ni = 0u64
+    while ni < n {
+        let ci = 0u64
+        while ci < c {
+            let oy = 0u64
+            while oy < oh {
+                let ox = 0u64
+                while ox < ow {
+                    let iy0 = oy.to_i64() * spec.sh.to_i64() - spec.pt
+                    let ix0 = ox.to_i64() * spec.sw.to_i64() - spec.pl
+                    let sum = 0.0f32
+                    let cnt = 0u64
+                    let ky = 0u64
+                    while ky < spec.kh {
+                        let iy = iy0 + ky.to_i64()
+                        if iy >= 0i64 && iy < h.to_i64() {
+                            let kx = 0u64
+                            while kx < spec.kw {
+                                let ix = ix0 + kx.to_i64()
+                                if ix >= 0i64 && ix < w.to_i64() {
+                                    let idx = ((ni * c + ci) * h + iy.to_u64()) * w + ix.to_u64()
+                                    sum += xv[idx]
+                                    cnt += 1u64
+                                } else if spec.include_pad { cnt += 1u64 }
+                                kx += 1u64
+                            }
+                        } else if spec.include_pad { cnt += spec.kw }
+                        ky += 1u64
+                    }
+                    let idx = ((ni * c + ci) * oh + oy) * ow + ox
+                    yv[idx] = if cnt == 0u64 { 0.0f32 } else { sum / cnt.to_f32() }
+                    ox += 1u64
+                }
+                oy += 1u64
+            }
+            ci += 1u64
+        }
+        ni += 1u64
+    }
+    out
+}
+
+/// Apply a fused Conv epilogue in place: (x * pre_scale + pre_shift), optional
+/// HardSwish, then * post_scale + post_shift.
+pub fn apply_epilogue(move x: Tensor, pre_scale: f32, pre_shift: f32, act: i64, post_scale: f32, post_shift: f32) -> Tensor {
+    if pre_scale == 1.0f32 && pre_shift == 0.0f32 && act == 0i64 && post_scale == 1.0f32 && post_shift == 0.0f32 {
+        return x
+    }
+    let n = x.f.len()
+    let yv = x.f.view_of_mut()
+    let a = std.simd.f32x8.splat(pre_scale)
+    let b = std.simd.f32x8.splat(pre_shift)
+    let c = std.simd.f32x8.splat(post_scale)
+    let d = std.simd.f32x8.splat(post_shift)
+    let one_sixth = std.simd.f32x8.splat(0.16666667f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let j = 0u64
+    while n - j >= 8u64 {
+        let mut_v = std.simd.f32x8.load_slice(yv, j) * a + b
+        if act != 0i64 {
+            let g = mut_v * one_sixth + half
+            let low = std.simd.f32x8.select(g < zero, zero, g)
+            let gate = std.simd.f32x8.select(low > one, one, low)
+            mut_v = mut_v * gate
+        }
+        mut_v = mut_v * c + d
+        std.simd.f32x8.store_slice(mut_v, mut yv, j)
+        j += 8u64
+    }
+    while j < n {
+        let v0 = yv[j] * pre_scale + pre_shift
+        let v1 = if act != 0i64 {
+            let g = v0 * 0.16666667f32 + 0.5f32
+            let gc = if g < 0.0f32 { 0.0f32 } else if g > 1.0f32 { 1.0f32 } else { g }
+            v0 * gc
+        } else { v0 }
+        yv[j] = v1 * post_scale + post_shift
+        j += 1u64
+    }
+    x
+}

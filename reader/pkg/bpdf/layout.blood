@@ -1,0 +1,391 @@
+/// From characters with positions to lines in reading order: words by the gaps between
+/// characters, columns by the empty strip between them, rows by their baseline.
+namespace bpdf
+
+/// A stretch of characters on one baseline without a wide gap: `chars[a..b]`.
+@derive(Copy, Eq, Show)
+pub struct Piece {
+    pub x0: f64,
+    pub x1: f64,
+    pub y: f64,
+    pub size: f64,
+    pub a: u64,
+    pub b: u64,
+    pub bold: bool,
+    pub mono: bool,
+    /// 1 and up: stands for that table of the page instead of text.
+    pub table: u64 = 0,
+}
+
+pub struct Cell { pub x0: f64, pub x1: f64, pub text: Vec<u32> }
+
+pub struct Line {
+    pub cells: Vec<Cell>,
+    pub x0: f64,
+    pub x1: f64,
+    pub y: f64,
+    pub size: f64,
+    pub bold: bool,
+    pub mono: bool,
+    pub block: u64,
+    pub page: u64,
+    /// A contents line: a title, dots, a page number.
+    pub contents: bool = false,
+    /// A whole table, by row and column, instead of text.
+    pub grid: Vec<Vec<Vec<u32>>> = [],
+    pub table: u64 = 0,
+}
+
+/// The character to keep for `c`: odd spaces become a space, symbol-font bullets a bullet,
+/// and control characters 0.
+pub fn tidy(c: u32) -> u32 {
+    if c == 9 || c == 10 || c == 13 || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000 { return 32 }
+    if c < 32 || (c >= 127 && c < 160) || c == 0xFEFF || (c >= 0x200B && c <= 0x200F) || c == 0x2060 { return 0 }
+    if c == 0xAD || c == 0x2010 || c == 0x2011 { return '-' }
+    if c >= 0xF000 && c <= 0xF0FF {
+        let low = c - 0xF000
+        if low == 0xB7 || low == 0xA7 || low == 0x6C || low == 0x6E || low == 0x9F { return 0x2022 }
+        if low == 0xFC || low == 0xFE { return 0x2713 }
+        if low == 0xD8 || low == 0xE0 || low == 0xE8 { return 0x2192 }
+        return if low >= 32 && low < 127 { low } else { UNKNOWN }
+    }
+    // Private-use codes and codes that are no character at all.
+    if (c >= 0xD800 && c < 0xF900) || (c >= 0xFFFE && c < 0x10000) || c >= 0xF0000 { return UNKNOWN }
+    c
+}
+
+/// Pushes `c`, writing ligatures such as "fi" as separate letters.
+pub fn push_plain(mut out: Vec<u32>, c: u32) {
+    if c == 0xFB00 { out.push('f'); out.push('f') }
+    else if c == 0xFB01 { out.push('f'); out.push('i') }
+    else if c == 0xFB02 { out.push('f'); out.push('l') }
+    else if c == 0xFB03 { out.push('f'); out.push('f'); out.push('i') }
+    else if c == 0xFB04 { out.push('f'); out.push('f'); out.push('l') }
+    else if c == 0xFB05 || c == 0xFB06 { out.push('s'); out.push('t') }
+    else if (c >= 0xFB1D && c < 0xFE00) || (c >= 0xFE70 && c <= 0xFEFC) {
+        let v = if c < 0xFE00 { FORMS_A[(c - 0xFB1D).to_u64()] } else { FORMS_B[(c - 0xFE70).to_u64()] }
+        let plain: Vec<u32> = if v == 0 { [c] } else { [] }
+        while v > 0 { plain.push((v & 0xFFFF).to_u32()); v = v >> 16 }
+        push_visual(mut out, plain)
+    }
+    else { out.push(c) }
+}
+
+const WORD_GAP: f64 = 0.17
+const CELL_GAP: f64 = 1.3
+
+/// The pieces of the characters printed in direction `dir`, in the order they were drawn. A gap
+/// over `cell_gap` times the text size ends a piece.
+pub fn pieces_of(glyphs: Vec<Glyph>, dir: u8, cell_gap: f64, mut chars: Vec<u32>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let open = false
+    let cur = Piece { x0: 0.0, x1: 0.0, y: 0.0, size: 0.0, a: 0, b: 0, bold: false, mono: false }
+    let pen: f64 = 0.0
+    let space = false
+    let bolds: u64 = 0
+    let monos: u64 = 0
+    let count: u64 = 0
+    let last_x: f64 = 0.0
+    let last_c: u32 = 0
+    // Vowel signs drawn before the letter they sit on.
+    let waiting: Vec<u32> = []
+    for g in left_to_right(glyphs) {
+        if g.dir != dir || g.size < 0.5 { continue }
+        let c = tidy(g.ch)
+        if c == 0 { continue }
+        if is_mark(c) {
+            let mid = (g.x0 + g.x1) / 2.0
+            // At the edge between two letters it belongs to the one still to come.
+            if open && !space && mid > last_x - 0.15 * cur.size && mid < pen - 0.1 * (pen - last_x) { chars.push(c) } else { waiting.push(c) }
+            continue
+        }
+        if open {
+            let near = (g.y - cur.y).abs() < 0.12 * cur.size && g.size > 0.85 * cur.size && g.size < 1.18 * cur.size
+            // The same letter drawn twice to look bold.
+            if near && c == last_c && c != 32 && (g.x0 - last_x).abs() < 0.12 * cur.size { continue }
+            if !near || g.x0 - pen < 0.0 - 0.6 * cur.size || (is_rtl(c) && g.x0 < last_x - 0.05 * cur.size) || g.x0 - cur.x1 > cell_gap * cur.size {
+                close(mut out, mut cur, chars, bolds, monos, count)
+                open = false
+            }
+        }
+        if c == 32 {
+            if open {
+                space = true
+                if g.x1 > pen { pen = g.x1 }
+            }
+            continue
+        }
+        if !open {
+            cur = Piece { x0: g.x0, x1: g.x1, y: g.y, size: g.size, a: chars.len(), b: 0, bold: false, mono: false }
+            open = true
+            bolds = 0
+            monos = 0
+            count = 0
+        } else if space || g.x0 - pen > WORD_GAP * g.size { chars.push(32) }
+        space = false
+        push_plain(mut chars, c)
+        // Drawn from left to right, so the last sign is read first.
+        for k in 0..waiting.len() { chars.push(waiting[waiting.len() - 1 - k]) }
+        waiting.clear()
+        count += 1
+        if (g.flags & BOLD) != 0 { bolds += 1 }
+        if (g.flags & MONO) != 0 { monos += 1 }
+        if g.x1 > cur.x1 { cur.x1 = g.x1 }
+        pen = g.x1
+        last_x = g.x0
+        last_c = c
+    }
+    if open { close(mut out, mut cur, chars, bolds, monos, count) }
+    out
+}
+
+fn close(mut out: Vec<Piece>, mut cur: Piece, chars: Vec<u32>, bolds: u64, monos: u64, count: u64) {
+    cur.b = chars.len()
+    cur.bold = bolds * 10 >= count * 9
+    cur.mono = monos * 10 >= count * 9
+    // Shadowed text prints a whole stretch twice, almost in place.
+    let from: u64 = if out.len() > 40 { out.len() - 40 } else { 0 }
+    for i in from..out.len() {
+        let o = out[i]
+        if o.b - o.a == cur.b - cur.a && (o.x0 - cur.x0).abs() < 0.2 * cur.size && (o.y - cur.y).abs() < 0.2 * cur.size {
+            let same = true
+            for k in 0..(o.b - o.a) { if chars[o.a + k] != chars[cur.a + k] { same = false; break } }
+            if same { return }
+        }
+    }
+    out.push(cur)
+}
+
+/// Orders the pieces `idx` for reading and adds their lines, one block per column stretch.
+pub fn order(ps: Vec<Piece>, chars: Vec<u32>, idx: Vec<u64>, rtl: bool, page: u64, depth: u64, mut blocks: u64, mut out: Vec<Line>) {
+    if idx.len() == 0 { return }
+    if depth < 6 && idx.len() >= 8 {
+        if gutter(ps, idx) is .Some(x) {
+            split(ps, chars, idx, x, rtl, page, depth, mut blocks, mut out)
+            return
+        }
+    }
+    rows(ps, chars, idx, page, blocks, mut out)
+    blocks += 1
+}
+
+fn typical_size(ps: Vec<Piece>, idx: Vec<u64>) -> f64 {
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for i in idx {
+        let w = (ps[i].b - ps[i].a).to_f64()
+        sum += ps[i].size * w
+        n += w
+    }
+    if n > 0.0 { sum / n } else { 10.0 }
+}
+
+/// The middle of the empty strip between two columns of running text, if there is one.
+fn gutter(ps: Vec<Piece>, idx: Vec<u64>) -> Option<f64> {
+    let s = typical_size(ps, idx)
+    let lo: f64 = 1.0e9
+    let hi: f64 = -1.0e9
+    for i in idx {
+        if ps[i].x0 < lo { lo = ps[i].x0 }
+        if ps[i].x1 > hi { hi = ps[i].x1 }
+    }
+    if hi - lo < 24.0 * s { return .None }
+    let best: f64 = 0.0
+    let from: f64 = 0.0
+    let to: f64 = 0.0
+    let steps: u64 = 160
+    for k in 16..(steps - 16) {
+        let x = lo + (hi - lo) * k.to_f64() / steps.to_f64()
+        let left: f64 = 0.0
+        let right: f64 = 0.0
+        let across: f64 = 0.0
+        let left_wide: f64 = 0.0
+        let right_wide: f64 = 0.0
+        let left_rows: u64 = 0
+        let right_rows: u64 = 0
+        for i in idx {
+            let p = ps[i]
+            let w = p.x1 - p.x0
+            if p.x1 <= x - 0.3 * s {
+                left += w
+                if w >= 9.0 * s { left_wide += w; left_rows += 1 }
+            } else if p.x0 >= x + 0.3 * s {
+                right += w
+                if w >= 9.0 * s { right_wide += w; right_rows += 1 }
+            } else { across += w }
+        }
+        if left_rows < 4 || right_rows < 4 || left_wide < 0.6 * left || right_wide < 0.6 * right { continue }
+        let score = left + right - across
+        if score > best * 1.001 {
+            best = score
+            from = x
+            to = x
+        } else if score > best * 0.999 && best > 0.0 { to = x }
+    }
+    if best > 0.0 { .Some((from + to) / 2.0) } else { .None }
+}
+
+/// Reads the left column, then the right, between the pieces that span both. The other way
+/// round on a page written from right to left.
+fn split(ps: Vec<Piece>, chars: Vec<u32>, idx: Vec<u64>, x: f64, rtl: bool, page: u64, depth: u64, mut blocks: u64, mut out: Vec<Line>) {
+    let across: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in idx { if ps[i].x0 < x && ps[i].x1 > x { across.push(i) } else { rest.push(i) } }
+    across.sort_by { a, b => by_height(ps[b].y, ps[a].y) }
+    rest.sort_by { a, b => by_height(ps[b].y, ps[a].y) }
+    let at: u64 = 0
+    let k: u64 = 0
+    let spanning: Vec<u64> = []
+    loop () {
+        let left: Vec<u64> = []
+        let right: Vec<u64> = []
+        let floor: f64 = if k < across.len() { ps[across[k]].y + 0.3 * ps[across[k]].size } else { -1.0e12 }
+        while at < rest.len() && ps[rest[at]].y > floor {
+            if ps[rest[at]].x0 < x { left.push(rest[at]) } else { right.push(rest[at]) }
+            at += 1
+        }
+        if left.len() + right.len() > 0 {
+            order(ps, chars, spanning, rtl, page, depth + 1, mut blocks, mut out)
+            spanning.clear()
+            order(ps, chars, if rtl { right } else { left }, rtl, page, depth + 1, mut blocks, mut out)
+            order(ps, chars, if rtl { left } else { right }, rtl, page, depth + 1, mut blocks, mut out)
+        }
+        if k >= across.len() { break }
+        // Everything on the same row as a spanning piece goes with it.
+        let row = ps[across[k]].y - 0.3 * ps[across[k]].size
+        spanning.push(across[k])
+        k += 1
+        while at < rest.len() && ps[rest[at]].y > row { spanning.push(rest[at]); at += 1 }
+        continue()
+    }
+    order(ps, chars, spanning, rtl, page, depth + 1, mut blocks, mut out)
+}
+
+fn by_height(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Groups pieces into rows by baseline and adds one line per row, top to bottom.
+fn rows(ps: Vec<Piece>, chars: Vec<u32>, idx: Vec<u64>, page: u64, block: u64, mut out: Vec<Line>) {
+    let todo: Vec<u64> = []
+    for i in idx { todo.push(i) }
+    todo.sort_by { a, b => by_height(ps[b].y, ps[a].y) }
+    let used: Vec<bool> = Vec.filled(todo.len(), false)
+    for i in 0..todo.len() {
+        if used[i] { continue }
+        if ps[todo[i]].table > 0 {
+            let p = ps[todo[i]]
+            used[i] = true
+            out.push(Line { cells: [], x0: p.x0, x1: p.x1, y: p.y, size: p.size, bold: false, mono: false, block, page, table: p.table })
+            continue
+        }
+        // The row's baseline is that of its biggest text, so raised and lowered marks join it.
+        let base = ps[todo[i]]
+        let j = i + 1
+        while j < todo.len() && ps[todo[j]].y > base.y - 0.75 * base.size {
+            let q = ps[todo[j]]
+            if !used[j] && q.table == 0 && q.size > base.size * 1.18 && base.y - q.y < 0.6 * q.size { base = q }
+            j += 1
+        }
+        let row: Vec<u64> = []
+        for k in i..todo.len() {
+            let q = ps[todo[k]]
+            if q.y < base.y - 0.8 * base.size { break }
+            if used[k] || q.table > 0 { continue }
+            let small = q.size < 0.85 * base.size
+            let reach: f64 = if small { 0.62 } else { 0.3 }
+            if (q.y - base.y).abs() <= reach * base.size {
+                row.push(todo[k])
+                used[k] = true
+            }
+        }
+        if !used[i] {
+            row.push(todo[i])
+            used[i] = true
+        }
+        row.sort_by { a, b => by_height(ps[a].x0, ps[b].x0) }
+        out.push(line_of(ps, chars, row, page, block))
+    }
+}
+
+fn line_of(ps: Vec<Piece>, chars: Vec<u32>, row: Vec<u64>, page: u64, block: u64) -> Line {
+    let first = ps[row[0]]
+    let cells: Vec<Cell> = []
+    let text: Vec<u32> = []
+    let x0 = first.x0
+    let end = first.x0
+    let size = first.size
+    let y = first.y
+    let most: u64 = 0
+    let bold = true
+    let mono = true
+    for i in row {
+        let p = ps[i]
+        let gap = p.x0 - end
+        if text.len() > 0 {
+            if gap > CELL_GAP * std.f64.max(p.size, size) {
+                cells.push(Cell { x0, x1: end, text: std.mem.replace(mut text, []) })
+                x0 = p.x0
+            } else if gap > WORD_GAP * std.f64.min(p.size, size) { text.push(32) }
+        }
+        for k in p.a..p.b { text.push(chars[k]) }
+        if p.x1 > end { end = p.x1 }
+        if p.b - p.a > most {
+            most = p.b - p.a
+            size = p.size
+            y = p.y
+        }
+        if !p.bold { bold = false }
+        if !p.mono { mono = false }
+    }
+    cells.push(Cell { x0, x1: end, text: move text })
+    Line { cells: move cells, x0: first.x0, x1: end, y, size, bold, mono, block, page }
+}
+
+/// The lines of a page's characters. Text printed in the page's main direction comes first.
+pub fn page_lines(all: Vec<Glyph>, edges: Vec<Edge>, page: u64, mut blocks: u64, mut out: Vec<Line>) {
+    let counts: Vec<u64> = [0, 0, 0, 0]
+    for g in all { counts[g.dir.to_u64()] += 1 }
+    let main: u64 = 0
+    for d in 1..4 { if counts[d] > counts[main] { main = d } }
+    let taken: Vec<bool> = Vec.filled(all.len(), false)
+    let rtl = mostly_rtl(all)
+    let grids = find_grids(edges, all, main.to_u8(), rtl, mut taken)
+    let glyphs: Vec<Glyph> = []
+    for i in 0..all.len() { if !taken[i] { glyphs.push(all[i]) } }
+    for k in 0..4 {
+        let d = (main + k) % 4
+        if counts[d] == 0 { continue }
+        let chars: Vec<u32> = []
+        let ps = pieces_of(glyphs, d.to_u8(), CELL_GAP, mut chars)
+        if k == 0 {
+            for t in 0..grids.len() { ps.push(Piece { x0: grids[t].x0, x1: grids[t].x1, y: grids[t].top - 10.0, size: 10.0, a: 0, b: 0, bold: false, mono: false, table: t + 1 }) }
+        }
+        let idx: Vec<u64> = []
+        for i in 0..ps.len() { idx.push(i) }
+        let from = out.len()
+        order(ps, chars, idx, rtl, page, 0, mut blocks, mut out)
+        blocks += 1
+        for i in from..out.len() {
+            let t = out[i].table
+            if t > 0 {
+                for r in grids[t - 1].cells {
+                    let row = r.clone()
+                    if rtl { row.reverse() }
+                    out[i].grid.push(move row)
+                }
+            }
+            // From here on a page written from right to left is mirrored, so its lines start at x0.
+            let cells: Vec<Cell> = []
+            for c in out[i].cells {
+                let text = logical(c.text, rtl)
+                cells.push(if rtl { Cell { x0: 0.0 - c.x1, x1: 0.0 - c.x0, text: move text } } else { Cell { x0: c.x0, x1: c.x1, text: move text } })
+            }
+            if rtl {
+                cells.reverse()
+                let x0 = out[i].x0
+                out[i].x0 = 0.0 - out[i].x1
+                out[i].x1 = 0.0 - x0
+            }
+            out[i].cells = move cells
+        }
+    }
+}

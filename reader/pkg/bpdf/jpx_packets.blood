@@ -1,0 +1,200 @@
+/// The packets of a JPEG 2000 tile (ITU-T T.800 annex B): which bytes belong to which code block.
+namespace bpdf
+
+/// How a component is cut up and coded. `exact`: the 5/3 wavelet, which loses nothing.
+/// `areas`: the size of the precincts of each resolution, as powers of two.
+struct Coding { levels: u64, wide: u32, high: u32, style: u32, exact: bool, areas: Vec<(u32, u32)> }
+
+/// How coefficients were rounded: kind of rounding, spare bits, and (exponent, fraction) of each band.
+struct Rounding { kind: u32, spare: u32, steps: Vec<(u32, u32)> }
+
+/// A stretch of packets in an order of its own: from resolution and component, up to layer,
+/// resolution and component.
+@derive(Copy)
+struct Order { res: u64, comp: u64, layers: u64, res_end: u64, comp_end: u64, kind: u32 }
+
+struct JpxSetup {
+    layers: u64, order: u32, mixed: bool, start_marks: bool, end_marks: bool,
+    coding: Vec<Coding>, own_coding: Vec<bool>, rounding: Vec<Rounding>, own_rounding: Vec<bool>, shift: Vec<u32>, orders: Vec<Order>,
+}
+
+/// A band of one resolution. (left, top): where it goes in the picture of its resolution.
+@derive(Copy)
+struct Band { comp: u64, res: u64, x0: u64, y0: u64, x1: u64, y1: u64, left: u64, top: u64, kind: u64, planes: u32, step: f32 }
+
+struct Block { band: u64, x0: u64, y0: u64, x1: u64, y1: u64, seen: bool, missing: u32, size_bits: u32, parts: Vec<Stretch>, data: Vec<u8> }
+
+/// Numbers that several blocks share, coded from the top of a pyramid down.
+struct Pyramid { wide: Vec<u64>, start: Vec<u64>, value: Vec<u32>, low: Vec<u32> }
+
+struct AreaBand { first: u64, w: u64, h: u64, seen: Pyramid, missing: Pyramid }
+
+/// A precinct: the blocks whose data comes in the same packets.
+struct Area { comp: u64, res: u64, number: u64, x: u64, y: u64, done: u64, bands: Vec<AreaBand> }
+
+fn pyramid(w: u64, h: u64) -> Pyramid {
+    let wide: Vec<u64> = []
+    let start: Vec<u64> = []
+    let n: u64 = 0
+    let (a, b) = (w, h)
+    loop () {
+        wide.push(a)
+        start.push(n)
+        n += a * b
+        if a <= 1 && b <= 1 { break }
+        a = (a + 1) / 2
+        b = (b + 1) / 2
+        continue()
+    }
+    Pyramid { wide: move wide, start: move start, value: Vec.filled(n, 0xFFFFFFFF), low: Vec.filled(n, 0) }
+}
+
+/// Header bits. After a byte 0xFF the next one has only seven.
+struct HeaderBits { at: u64, left: u32, last: u32 }
+
+@inline
+fn header_bit(d: [u8], mut b: HeaderBits) -> u32 {
+    if b.left == 0 {
+        b.left = if b.last == 0xFF { 7 } else { 8 }
+        b.last = if b.at < d.len() { d[b.at].to_u32() } else { 0 }
+        b.at += 1
+    }
+    b.left -= 1
+    (b.last >> b.left) & 1
+}
+
+fn header_bits(d: [u8], mut b: HeaderBits, n: u32) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n { v = v * 2 + header_bit(d, mut b).to_u64() }
+    v
+}
+
+/// Whether the number of block (x, y) is below `limit`.
+fn is_below(d: [u8], mut b: HeaderBits, mut p: Pyramid, x: u64, y: u64, limit: u32) -> bool {
+    let low: u32 = 0
+    let level = p.wide.len()
+    while level > 0 {
+        level -= 1
+        let i = p.start[level] + (y >> level) * p.wide[level] + (x >> level)
+        if p.low[i] > low { low = p.low[i] }
+        while low < limit && low < p.value[i] {
+            if header_bit(d, mut b) == 1 { p.value[i] = low } else { low += 1 }
+        }
+        p.low[i] = low
+        if level == 0 { return p.value[i] < limit }
+    }
+    false
+}
+
+/// How many coding passes a packet adds to a block.
+priv fn pass_count(d: [u8], mut b: HeaderBits) -> u32 {
+    if header_bit(d, mut b) == 0 { return 1 }
+    if header_bit(d, mut b) == 0 { return 2 }
+    let v = header_bits(d, mut b, 2).to_u32()
+    if v < 3 { return 3 + v }
+    v = header_bits(d, mut b, 5).to_u32()
+    if v < 31 { return 6 + v }
+    37 + header_bits(d, mut b, 7).to_u32()
+}
+
+/// How many passes stretch `i` of a block's data can hold.
+priv fn room_in(i: u64, style: u32) -> u32 {
+    if (style & 4) != 0 { 1 } else if (style & 1) == 0 { 1000 } else if i == 0 { 10 } else if i % 2 == 1 { 2 } else { 1 }
+}
+
+/// Reads one packet at `at` and moves on. False at the end of the data.
+priv fn read_packet(d: [u8], mut at: u64, mut a: Area, mut blocks: Vec<Block>, layer: u64, s: JpxSetup) -> bool {
+    if s.start_marks && at + 6 <= d.len() && d[at] == 0xFF && d[at + 1] == 0x91 { at += 6 }
+    if at >= d.len() { return false }
+    let style = s.coding[a.comp].style
+    let b = HeaderBits { at, left: 0, last: 0 }
+    // Block, stretch of its data, bytes, and whether the stretch is new.
+    let coming: Vec<(u64, u64, u64, bool)> = []
+    if header_bit(d, mut b) == 1 {
+        for k in 0..a.bands.len() {
+            for i in 0..(a.bands[k].w * a.bands[k].h) {
+                let x = i % a.bands[k].w
+                let y = i / a.bands[k].w
+                let n = a.bands[k].first + i
+                let here = if blocks[n].seen { header_bit(d, mut b) == 1 } else { is_below(d, mut b, mut a.bands[k].seen, x, y, layer.to_u32() + 1) }
+                if b.at > d.len() + 8 { return false }
+                if !here { continue }
+                if !blocks[n].seen {
+                    let z: u32 = 1
+                    while !is_below(d, mut b, mut a.bands[k].missing, x, y, z) { z += 1; if z > 80 { return false } }
+                    blocks[n].seen = true
+                    blocks[n].missing = z - 1
+                }
+                let passes = pass_count(d, mut b)
+                while header_bit(d, mut b) == 1 { blocks[n].size_bits += 1; if blocks[n].size_bits > 31 { return false } }
+                while passes > 0 {
+                    let last = blocks[n].parts.len()
+                    let fresh = last == 0 || blocks[n].parts[last - 1].passes >= room_in(last - 1, style)
+                    if fresh { blocks[n].parts.push(Stretch { from: 0, to: 0, passes: 0 }) } else { last -= 1 }
+                    let take = std.num.min(passes, room_in(last, style) - blocks[n].parts[last].passes)
+                    let extra: u32 = 0
+                    while (take >> (extra + 1)) > 0 { extra += 1 }
+                    let size = header_bits(d, mut b, blocks[n].size_bits + extra)
+                    blocks[n].parts[last].passes += take
+                    coming.push((n, last, size, fresh))
+                    passes -= take
+                }
+            }
+        }
+    }
+    // A header that ends in 0xFF has one more byte, for the bit left out.
+    at = if b.last == 0xFF { b.at + 1 } else { b.at }
+    if s.end_marks && at + 2 <= d.len() && d[at] == 0xFF && d[at + 1] == 0x92 { at += 2 }
+    for (n, i, size, fresh) in coming {
+        let end = std.num.min(at + size, d.len())
+        if fresh { blocks[n].parts[i].from = blocks[n].data.len() }
+        if at < end { blocks[n].data.push_bytes(d[at..end]) }
+        blocks[n].parts[i].to = blocks[n].data.len()
+        at = std.num.max(end, at)
+    }
+    true
+}
+
+/// Which of two precincts comes first in an order that goes by place or resolution.
+priv fn comes_first(a: Area, b: Area, kind: u32) -> std.Ordering {
+    let x = order_key(a, kind)
+    let y = order_key(b, kind)
+    for i in 0..5 { if x[i] < y[i] { return .Less }; if x[i] > y[i] { return .Greater } }
+    .Equal
+}
+
+priv fn order_key(a: Area, kind: u32) -> [u64; 5] {
+    if kind <= 1 { [a.res, a.comp, a.number, 0, 0] }
+    else if kind == 2 { [a.res, a.y, a.x, a.comp, a.number] }
+    else if kind == 3 { [a.y, a.x, a.comp, a.res, a.number] }
+    else { [a.comp, a.y, a.x, a.res, a.number] }
+}
+
+/// Reads all packets of a tile.
+fn read_packets(d: [u8], mut areas: Vec<Area>, mut blocks: Vec<Block>, s: JpxSetup) {
+    let at: u64 = 0
+    let orders = s.orders.clone()
+    if orders.len() == 0 { orders.push(Order { res: 0, comp: 0, layers: s.layers, res_end: 33, comp_end: 16384, kind: s.order }) }
+    for o in orders {
+        let layers = std.num.min(o.layers, s.layers)
+        areas.sort_by { a, b => comes_first(a, b, o.kind) }
+        if o.kind == 0 {
+            for l in 0..layers {
+                for i in 0..areas.len() { if is_in(areas[i], o) && areas[i].done == l { if !read_packet(d, mut at, mut areas[i], mut blocks, l, s) { return }; areas[i].done += 1 } }
+            }
+        } else if o.kind == 1 {
+            for r in o.res..std.num.min(o.res_end, 33) {
+                for l in 0..layers {
+                    for i in 0..areas.len() { if areas[i].res == r && is_in(areas[i], o) && areas[i].done == l { if !read_packet(d, mut at, mut areas[i], mut blocks, l, s) { return }; areas[i].done += 1 } }
+                }
+            }
+        } else {
+            for i in 0..areas.len() {
+                if !is_in(areas[i], o) { continue }
+                while areas[i].done < layers { let l = areas[i].done; if !read_packet(d, mut at, mut areas[i], mut blocks, l, s) { return }; areas[i].done += 1 }
+            }
+        }
+    }
+}
+
+priv fn is_in(a: Area, o: Order) -> bool { a.res >= o.res && a.res < o.res_end && a.comp >= o.comp && a.comp < o.comp_end }

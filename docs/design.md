@@ -25,6 +25,10 @@ Three opt-in presentation paths use the system Python 3.9+ standard library: the
 
 The playground owns one Blood-only lease. The terminal editor holds the current and previous source buffers in memory. It never opens a host editor, mounts a project directory or evaluates an expression on the host. The CLI stages `package.blood` and `main.blood` via workspace writes and invokes the guest compiler with fixed verbs. Expressions use a temporary main function without replacing the editor buffer. The compiler cache and guest filesystem are shared for the duration of the playground. The lease enforces expiry even if the UI exits abnormally.
 
+## PDF reader
+
+`reader/` is a separate Blood workspace, so its vendored libraries stay out of the core's dependency check. The build cross-compiles it to one static guest program, like the agent, and puts it on the `pdf` disk with a digest-pinned letter model. `pkg/cli/pdf.py` admits the bytes (a regular file, stdin or one policy-checked HTTPS document), then streams them to `blood-pdf` through Stream. The host checks only the size and signature; parsing happens as the unprivileged guest user. The agent gives this one program a higher CPU limit, because a scanned page needs 8-13 CPU seconds. The host deadline still bounds the VM.
+
 ## Named leases
 
 A named sandbox is supervised by one re-executed CLI, launched with an explicit environment, a private readiness socket and no inherited user descriptors. It owns the VM until TTL, destroy or a broken exchange. Boot has a separate deadline. The lease clock starts at readiness so a slow boot cannot consume the requested TTL. The client never sees a hypervisor descriptor. The lease owner serializes commands. Each guest process starts in a new PID namespace, while the VM retains its scratch space. A named session is one trust domain, not a way to isolate mutually untrusted jobs from each other.
@@ -33,7 +37,7 @@ On both hosts, the registry is a per-UID 0700 directory in /tmp. A short exclusi
 
 The SDK invokes the CLI without a host shell. An inherited status pipe separates structured phase information from untrusted guest output. The SDK has no independent hypervisor, network or language dispatch logic. Client cancellation closes the transport and discards the entire VM. No attempt is made to resume a partially consumed stream.
 
-Admission uses per-invocation and per-registry limits, not a unified quota across every process. Deadlines and output budgets are per command. Image assembly is a developer step, not a concurrent installation service. Selecting the Blood compiler uses two vCPUs and 3 GiB RAM; without it the VM uses one vCPU and 512 MiB. On Linux, a VM with Blood Browser and without the compiler uses two vCPUs and 512 MiB; macOS keeps one vCPU.
+Admission uses per-invocation and per-registry limits, not a unified quota across every process. Deadlines and output budgets are per command. Image assembly is a developer step, not a concurrent installation service. Selecting the Blood compiler uses two vCPUs and 3 GiB RAM; without it the VM uses one vCPU and 512 MiB. On Linux, a VM with Blood Browser and without the compiler uses two vCPUs and 512 MiB; macOS keeps one vCPU. A PDF VM uses four vCPUs and 1 GiB.
 
 ## Runtime packs
 

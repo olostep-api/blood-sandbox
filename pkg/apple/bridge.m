@@ -38,7 +38,7 @@ static VZVirtualMachineConfiguration *configuration(void) {
     VZLinuxBootLoader *loader = [[VZLinuxBootLoader alloc] initWithKernelURL:kernel];
     loader.initialRamdiskURL = ramdisk;
     NSMutableArray *disks = [NSMutableArray array];
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < PACK_COUNT; i++) {
         if (!selected(i)) continue;
         NSString *file = [NSString stringWithFormat:@"%s.sqfs", packs[i]];
         NSError *error = nil;
@@ -56,8 +56,11 @@ static VZVirtualMachineConfiguration *configuration(void) {
     config.storageDevices = disks;
     config.bootLoader = loader;
     BOOL compilerImage = selected(1);
-    config.CPUCount = compilerImage ? 2 : 1;
-    config.memorySize = (compilerImage ? 3072ULL : 512ULL) * 1024 * 1024;
+    // Reading a scanned page takes 8-13 CPU seconds, spread over all cores.
+    BOOL pdfImage = selected(6);
+    NSUInteger cores = MIN(4, NSProcessInfo.processInfo.activeProcessorCount);
+    config.CPUCount = compilerImage ? 2 : pdfImage ? cores : 1;
+    config.memorySize = (compilerImage ? 3072ULL : pdfImage ? 1024ULL : 512ULL) * 1024 * 1024;
     config.entropyDevices = @[[[VZVirtioEntropyDeviceConfiguration alloc] init]];
     config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
     // Never forward console input. Boot diagnostics are opt-in for trusted images.

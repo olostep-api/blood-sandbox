@@ -1,0 +1,126 @@
+/// Convolutions without groups. The 1x1 ones are the bulk of the letter model's work.
+namespace bloodonnx
+
+/// Columns worked on together. Two eight-lane vectors.
+const STRIP: u64 = 16
+/// Output channels worked on together. With STRIP it fills the vector registers of ARM64 and AVX2.
+const ROWS: u64 = 4
+
+/// The weights in the order they are used: for every four output channels, four weights of each
+/// input channel side by side. Missing channels in the last group are zeros.
+fn pack_weights(wv: [f32], cin: u64, cout: u64) -> Vec<f32> {
+    let groups = (cout + ROWS - 1) / ROWS
+    let out: Vec<f32> = Vec.filled(groups * ROWS * cin, 0.0f32)
+    let to = out.view_of_mut()
+    for oc in 0..cout {
+        let row = wv[(oc * cin)..(oc * cin + cin)]
+        let at = oc / ROWS * ROWS * cin + oc % ROWS
+        for c in 0..cin { to[at + c * ROWS] = row[c] }
+    }
+    out
+}
+
+/// Puts the inputs of up to STRIP places of a row side by side: for each channel and each weight of
+/// its filter, one input for every place. Places outside the picture are zeros.
+@inline
+fn pack_strip(x: [f32], cin: u64, h: u64, wd: u64, kh: u64, kw: u64, oy: u64, ox: u64, wide: u64, spec: ConvSpec, mut to: [f32]) {
+    let t: u64 = 0
+    for c in 0..cin {
+        for ky in 0..kh {
+            let y = (oy * spec.sh + ky * spec.dh).to_i64() - spec.pt
+            for kx in 0..kw {
+                let from = (ox * spec.sw + kx * spec.dw).to_i64() - spec.pl
+                let inside = y >= 0 && y < h.to_i64()
+                let row = if inside { (c * h + y.to_u64()) * wd } else { 0 }
+                if inside && spec.sw == 1 && wide == STRIP && from >= 0 && from + STRIP.to_i64() <= wd.to_i64() {
+                    let at = row + from.to_u64()
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, at), mut to, t)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, at + 8), mut to, t + 8)
+                } else {
+                    for i in 0..wide {
+                        let at = from + (i * spec.sw).to_i64()
+                        to[t + i] = if inside && at >= 0 && at < wd.to_i64() { x[row + at.to_u64()] } else { 0.0f32 }
+                    }
+                }
+                t += STRIP
+            }
+        }
+    }
+}
+
+/// A convolution without groups: `cin` channels of `h` by `wd` in, `cout` channels of `oh` by `ow` out.
+fn conv_packed(xv: [f32], wv: [f32], bias: [f32], mut yv: [f32], n: u64, cin: u64, cout: u64, h: u64, wd: u64, kh: u64, kw: u64, oh: u64, ow: u64, spec: ConvSpec) {
+    let taps = cin * kh * kw
+    let weights = pack_weights(wv, taps, cout)
+    let strip: Vec<f32> = Vec.filled(taps * STRIP, 0.0f32)
+    let sums: Vec<f32> = Vec.filled(ROWS * STRIP, 0.0f32)
+    for b in 0..n {
+        let x = xv[(b * cin * h * wd)..((b + 1) * cin * h * wd)]
+        for oy in 0..oh {
+            let ox: u64 = 0
+            while ox < ow {
+                let wide = min64(STRIP, ow - ox)
+                // A strip's inputs lie far apart in memory. Side by side they load fast, and all output channels use them.
+                pack_strip(x, cin, h, wd, kh, kw, oy, ox, wide, spec, mut strip.view_of_mut())
+                let oc: u64 = 0
+                while oc < cout {
+                    let rows = min64(ROWS, cout - oc)
+                    let first: [f32; 4] = [0.0f32, 0.0, 0.0, 0.0]
+                    if bias.len() > 0 { for i in 0..rows { first[i] = bias[oc + i] } }
+                    let out = sums.view_of_mut()
+                    strip_4x16(strip.view_of(), weights[(oc * taps)..((oc + ROWS) * taps)], first, mut out)
+                    for i in 0..rows {
+                        let to = ((b * cout + oc + i) * oh + oy) * ow + ox
+                        if wide == STRIP {
+                            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, i * STRIP), mut yv, to)
+                            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, i * STRIP + 8), mut yv, to + 8)
+                        } else {
+                            for k in 0..wide { yv[to + k] = out[i * STRIP + k] }
+                        }
+                    }
+                    oc += ROWS
+                }
+                ox += STRIP
+            }
+        }
+    }
+}
+
+/// Four output channels of one strip.
+@inline
+fn strip_4x16(xs: [f32], ws: [f32], first: [f32; 4], mut out: [f32]) {
+    let a0 = std.simd.f32x8.splat(first[0])
+    let a1 = std.simd.f32x8.splat(first[1])
+    let a2 = std.simd.f32x8.splat(first[2])
+    let a3 = std.simd.f32x8.splat(first[3])
+    let b0 = a0
+    let b1 = a1
+    let b2 = a2
+    let b3 = a3
+    let n = min64(xs.len() / STRIP, ws.len() / ROWS)
+    for c in 0..n {
+        let lo = std.simd.f32x8.load_slice(xs, c * STRIP)
+        let hi = std.simd.f32x8.load_slice(xs, c * STRIP + 8)
+        let w = std.simd.f32x4.load_slice(ws, c * ROWS)
+        let w0 = std.simd.f32x8.splat(std.simd.f32x4.lane(w, 0))
+        let w1 = std.simd.f32x8.splat(std.simd.f32x4.lane(w, 1))
+        let w2 = std.simd.f32x8.splat(std.simd.f32x4.lane(w, 2))
+        let w3 = std.simd.f32x8.splat(std.simd.f32x4.lane(w, 3))
+        a0 = std.simd.f32x8.fma(lo, w0, a0)
+        a1 = std.simd.f32x8.fma(lo, w1, a1)
+        a2 = std.simd.f32x8.fma(lo, w2, a2)
+        a3 = std.simd.f32x8.fma(lo, w3, a3)
+        b0 = std.simd.f32x8.fma(hi, w0, b0)
+        b1 = std.simd.f32x8.fma(hi, w1, b1)
+        b2 = std.simd.f32x8.fma(hi, w2, b2)
+        b3 = std.simd.f32x8.fma(hi, w3, b3)
+    }
+    std.simd.f32x8.store_slice(a0, mut out, 0)
+    std.simd.f32x8.store_slice(b0, mut out, 8)
+    std.simd.f32x8.store_slice(a1, mut out, 16)
+    std.simd.f32x8.store_slice(b1, mut out, 24)
+    std.simd.f32x8.store_slice(a2, mut out, 32)
+    std.simd.f32x8.store_slice(b2, mut out, 40)
+    std.simd.f32x8.store_slice(a3, mut out, 48)
+    std.simd.f32x8.store_slice(b3, mut out, 56)
+}
