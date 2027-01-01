@@ -1,5 +1,6 @@
 """Exercise the embedded importer and real HTTP parser with no network access."""
 import io
+import json
 import os
 from pathlib import Path
 import runpy
@@ -376,6 +377,146 @@ class AssetTest(unittest.TestCase):
         with patch('socket.getaddrinfo') as dns, self.assertRaisesRegex(ValueError, 'timed out'):
             self.broker.get(*self.admit())
         dns.assert_not_called()
+
+
+class CrawlOrderTest(unittest.TestCase):
+    """A slow page must not idle the other tabs, and output keeps discovery order."""
+
+    def test_free_tab_passes_a_slow_sibling(self):
+        from types import SimpleNamespace
+        ns = {'__name__': 'blood_adapter'}
+        for name in ('snapshot', 'assets', 'markdown', 'page', 'web', 'crawl'):
+            exec(compile((cli / f'{name}.py').read_text(), name, 'exec'), ns)
+        site = 'https://example.com'
+        children = [f'{site}/p{i}' for i in range(1, 7)]
+        release, started, lock, passed = threading.Event(), [], threading.Lock(), []
+
+        class Browser:
+            def has_capacity(self):
+                return True
+
+            def visit(self, opt, url, limit, page, check_page=None, links=False):
+                parts = ns['_snapshot_url'](url)
+                check_page(parts, None, None)
+                with lock:
+                    started.append(parts.path)
+                    if len(started) == 5:  # /p1 is still loading: 3 pages passed it.
+                        release.set()
+                if parts.path == '/p1':
+                    passed.append(release.wait(5))
+                page.update(url=url, assets={}, links=children if parts.path == '/' else [])
+                return parts.path.encode(), None
+
+        opt = SimpleNamespace(source=site + '/', max_depth=1, limit=7, concurrency=2, delay_ms=0,
+                              resume=None, timeout=60, max_download_mib=1, output='-')
+        crawl = ns['Crawl'](opt, 1 << 20, None, None)
+        crawl.scope.rules['example.com'] = []
+        crawl.batch(Browser())
+        self.assertEqual(passed, [True], 'other tabs waited behind the slow page')
+        urls = [json.loads(line)['url'] for line in bytes(crawl.out).splitlines()]
+        self.assertEqual(urls, [site + '/'] + children)
+
+
+class CrawlRecoveryTest(unittest.TestCase):
+    """A crashed tab retires its VM; unfinished pages retry in order with fewer tabs."""
+
+    site = 'https://example.com'
+
+    def crawl(self, crash, *, tabs=4, pages=8, redirect=None):
+        # crash(path, attempt) -> True to fail that visit like a dead DevTools pipe.
+        # Other pages in the same VM hang until the VM is killed, as observed when
+        # Blood Browser runs out of memory.
+        from types import SimpleNamespace
+        ns = {'__name__': 'blood_adapter'}
+        for name in ('snapshot', 'assets', 'markdown', 'page', 'web', 'crawl'):
+            exec(compile((cli / f'{name}.py').read_text(), name, 'exec'), ns)
+        children = [f'{self.site}/p{i}' for i in range(1, pages + 1)]
+        seen, vms, lock = {}, [], threading.Lock()
+
+        class Proc:
+            def __init__(self):
+                self.killed = threading.Event()
+
+            def kill(self):
+                self.killed.set()
+
+        class Browser:
+            def __init__(self):
+                self.proc = Proc()
+
+            def has_capacity(self):
+                return True
+
+            def visit(self, opt, url, limit, page, check_page=None, links=False):
+                parts = ns['_snapshot_url'](url)
+                with lock:
+                    attempt = seen[parts.path] = seen.get(parts.path, 0) + 1
+                check_page(parts, None, None)
+                if redirect and parts.path == redirect[0]:
+                    target = ns['_snapshot_url'](self_site + redirect[1])
+                    check_page(target, None, None)
+                    parts = target
+                if crash(parts.path, attempt):
+                    raise ValueError
+                if parts.path != '/' and self.proc.killed.wait(0.05):
+                    raise ValueError  # sibling of a crash: the pipe closed under it
+                page.update(url=parts.geturl(), assets={}, links=children if parts.path == '/' else [])
+                return parts.path.encode(), None
+
+        self_site = self.site
+
+        def run_browser(opt, allowed, operation, crawl=None):
+            browser = Browser()
+            vms.append(browser)
+            try:
+                operation(browser)
+            except ns['_SnapshotError'] as error:  # as run_browser does
+                return 125, 'fetch', b'', (str(error) + '\n').encode(), b''
+            if browser.proc.killed.is_set():
+                return 125, 'artifact', b'', b'browser capture failed\n', b''
+            return 0, 'execution', b'', b'', b''
+
+        ns['run_browser'] = run_browser
+        opt = SimpleNamespace(source=self.site + '/', max_depth=1, limit=pages + 1, concurrency=tabs,
+                              delay_ms=0, resume=None, timeout=60, max_download_mib=1, output='-')
+        crawl = ns['Crawl'](opt, 1 << 20, None, None)
+        crawl.scope.rules['example.com'] = []
+        result = {}
+        status = crawl.run(result)
+        rows = [json.loads(line) for line in bytes(crawl.out).splitlines()]
+        return status, result, rows, seen, crawl
+
+    def test_crash_retries_unfinished_pages_in_order(self):
+        status, result, rows, seen, crawl = self.crawl(lambda path, attempt: path == '/p2' and attempt == 1)
+        self.assertEqual(status[0], 0, status)
+        self.assertEqual([r['url'] for r in rows], [self.site + '/'] + [f'{self.site}/p{i}' for i in range(1, 9)])
+        self.assertFalse([r for r in rows if 'error' in r], 'a retried page must not read as already visited')
+        self.assertEqual((result['vmFailures'], result['concurrency'], result['failed']), (1, 2, 0))
+        self.assertEqual(seen['/p2'], 2)
+
+    def test_page_that_always_crashes_becomes_an_error_row(self):
+        status, result, rows, seen, _ = self.crawl(lambda path, attempt: path == '/p3')
+        self.assertEqual(status[0], 0, status)
+        self.assertEqual([r['url'] for r in rows], [self.site + '/'] + [f'{self.site}/p{i}' for i in range(1, 9)])
+        bad = [r for r in rows if 'error' in r]
+        self.assertEqual([(r['url'], r['error']) for r in bad],
+                         [(self.site + '/p3', 'browser VM failed 3 times on this page')])
+        self.assertEqual((result['failed'], result['vmFailures'], seen['/p3']), (1, 3, 3))
+        self.assertEqual(result['concurrency'], 1)
+
+    def test_seed_that_always_crashes_fails_the_crawl(self):
+        status, _, rows, seen, _ = self.crawl(lambda path, attempt: path == '/')
+        self.assertEqual(status[:2], (125, 'fetch'))
+        self.assertEqual((rows, seen['/']), ([], 3))
+
+    def test_retry_releases_redirect_targets(self):
+        # /p2 redirects to /landing and crashes once. The retry must not be
+        # rejected because the failed attempt already marked /landing visited.
+        status, result, rows, seen, _ = self.crawl(
+            lambda path, attempt: path == '/landing' and attempt == 1, redirect=('/p2', '/landing'))
+        self.assertEqual(status[0], 0, status)
+        self.assertIn(self.site + '/landing', [r['url'] for r in rows])
+        self.assertFalse([r for r in rows if 'error' in r])
 
 
 if __name__ == '__main__':

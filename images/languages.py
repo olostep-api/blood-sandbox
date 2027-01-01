@@ -11,6 +11,7 @@ import tempfile
 
 CACHE = Path('.build')
 BLOOD = 'blood-0.0.23-linux-arm64.tar.gz'
+BROWSER = 'v0.1.14'
 NODE = 'node-v22.24.0-linux-arm64.tar.xz'
 
 
@@ -49,11 +50,11 @@ def owner(name):
 def packages(arch='arm64'):
     if arch == 'amd64':
         yield 'blood-0.0.23-linux-x86_64.tar.gz', '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a', None
-        yield 'blood-browser-linux-x64.gz', '0456b8a9be60a4f03fc6be2628e568885d238a7a9d7c631fa8f5a024e8e0bf03', None
+        yield 'blood-browser-linux-x64.gz', '415e7da0b603b87ada0b6d73ee000b3125f3924b2be27360ba12cc6a5bdd13cd', None
         node = 'node-v22.24.0-linux-x64.tar.xz'
         yield node, 'd97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2', 'https://nodejs.org/dist/v22.24.0/' + node
     else:
-        yield 'blood-browser-linux-arm64.gz', '68735ad734c40b1f287fbab69e0e225f20948fc62ed1cedff243294e7f8d53a8', None
+        yield 'blood-browser-linux-arm64.gz', 'f3b0df5dc4b78b1e15170cfdef8dfdad90ca0632b6ed51c59e82dc6a634d992d', None
         yield BLOOD, 'd91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e', None
         yield NODE, '2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152', 'https://nodejs.org/dist/v22.24.0/' + NODE
     yield 'blood-pdf-en.onnx', 'c3461add59bb4323ecba96a492ab75e06dda42467c9e3d0c18db5d1d21924be8', MODEL + 'en.onnx'
@@ -77,7 +78,7 @@ def fetch(item):
             if url:
                 subprocess.run(['curl', '--proto', '=https', '-fsSL', '--retry', '2', '-o', file, url], check=True)
             elif owner(name) == 'browser':
-                subprocess.run(['gh', 'release', 'download', 'v0.1.1', '-R', 'context-dot-dev/blood-browser', '-p', name, '-D', temp], check=True)
+                subprocess.run(['gh', 'release', 'download', BROWSER, '-R', 'context-dot-dev/blood-browser', '-p', name, '-D', temp], check=True)
             else:
                 subprocess.run(['gh', 'release', 'download', 'v0.0.23', '-R', 'anomalyco/blood', '-p', name, '-D', temp], check=True)
             verify(file, digest)

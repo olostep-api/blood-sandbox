@@ -37,7 +37,7 @@ On both hosts, the registry is a per-UID 0700 directory in /tmp. A short exclusi
 
 The SDK invokes the CLI without a host shell. An inherited status pipe separates structured phase information from untrusted guest output. The SDK has no independent hypervisor, network or language dispatch logic. Client cancellation closes the transport and discards the entire VM. No attempt is made to resume a partially consumed stream.
 
-Admission uses per-invocation and per-registry limits, not a unified quota across every process. Deadlines and output budgets are per command. Image assembly is a developer step, not a concurrent installation service. Selecting the Blood compiler uses two vCPUs and 3 GiB RAM; without it the VM uses one vCPU and 512 MiB. A PDF VM uses four vCPUs and 1 GiB.
+Admission uses per-invocation and per-registry limits, not a unified quota across every process. Deadlines and output budgets are per command. Image assembly is a developer step, not a concurrent installation service. Selecting the Blood compiler uses two vCPUs and 3 GiB RAM; without it the VM uses one vCPU and 512 MiB. On Linux, a VM with Blood Browser and without the compiler uses two vCPUs and 512 MiB; macOS keeps one vCPU. A PDF VM uses four vCPUs and 1 GiB.
 
 ## Runtime packs
 
@@ -51,6 +51,6 @@ The [release builder and manager](distribution.md) operate outside the VM and th
 
 ## Supply chain
 
-Blood 0.0.23 and Blood Browser 0.1.1 are MIT upstream, with separate third-party terms. Zig 0.15.2 supplies the musl cross-linker. Alpine Linux virt and BusyBox are GPL-2.0-only; Debian packages and Node have individual licenses. The build checks archive SHA-256 values, plus the Alpine APK v2 signature and authenticated data digest. Debian selection is explicit from pinned trixie ARM64 and AMD64 indexes; images/lock.py is a maintenance action, not part of boot. Debian archives are read as files without running their maintainer scripts. A digest is not independent proof of origin. A complete notices and corresponding-source review is required before any redistribution.
+Blood 0.0.23 and Blood Browser 0.1.14 are MIT upstream, with separate third-party terms. Zig 0.15.2 supplies the musl cross-linker. Alpine Linux virt and BusyBox are GPL-2.0-only; Debian packages and Node have individual licenses. The build checks archive SHA-256 values, plus the Alpine APK v2 signature and authenticated data digest. Debian selection is explicit from pinned trixie ARM64 and AMD64 indexes; images/lock.py is a maintenance action, not part of boot. Debian archives are read as files without running their maintainer scripts. A digest is not independent proof of origin. A complete notices and corresponding-source review is required before any redistribution.
 
 Behavioral references are not source dependencies. No code, tests, configuration, private service data or credentials were imported from other products. Firecracker and jailer 1.19.0 come from the same pinned upstream release. The x86 kernel is from a dated Firecracker CI build, not a production support commitment. See images/x86.sh and images/x86.sha256. No host execution fallback.

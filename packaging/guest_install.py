@@ -19,7 +19,7 @@ STAGE = Path('stage')
 def download(item):
     name, digest, url = item
     if not url:
-        project, version = (('context-dot-dev/blood-browser', 'v0.1.1')
+        project, version = (('context-dot-dev/blood-browser', languages.BROWSER)
                             if languages.owner(name) == 'browser' else ('anomalyco/blood', 'v0.0.23'))
         url = RELEASE.format(project, version, name)
     path = CACHE / name

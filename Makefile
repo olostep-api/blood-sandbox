@@ -2,6 +2,7 @@ SHELL := /bin/sh
 PACKS ?= blood
 BLOOD := .build/blood
 ZIG := .build/zig-aarch64-macos-0.15.2/zig
+LINUX := .build/linux
 MAC_TARGET := -mmacosx-version-min=12.0
 MAC_CFLAGS := -O2 -Wall -Wextra -Werror -Wunguarded-availability $(MAC_TARGET)
 MAC_LINK = clang -O2 $(MAC_TARGET) -Wno-override-module .build/cli-ir/*.ll .build/bridge.o .build/leases.o .build/adapter.o -framework Foundation -framework Virtualization
@@ -131,7 +132,6 @@ release-preview: .build/blood-sandbox full-image linux-full
 	python3 packaging/release.py --version '$(RELEASE_VERSION)' --output '$(RELEASE_DIR)' --preview
 
 # Cross-build the dedicated Linux test bundle on the development Mac.
-LINUX := .build/linux
 XCC := $(ZIG) cc -target x86_64-linux-musl -march=x86_64_v3 -O2 -static -s -Wno-override-module
 .PHONY: linux linux-full linux-assets
 linux-assets:

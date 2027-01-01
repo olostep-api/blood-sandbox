@@ -267,28 +267,8 @@ fn exec_node(node: Node, values: Values) -> Tensor fails { RunError } {
     fail rerr("unsupported operator \"$op\"")
 }
 
-pub struct OpStat {
-    pub op: str,
-    pub node: str,
-    pub ns: u64,
-}
-
 /// Execute a compiled model. Returns every declared graph output.
 pub fn run(compiled: CompiledModel, mut inputs: Map<str, Tensor>) -> Map<str, Tensor> fails { RunError } {
-    let (out, _) = run_core(compiled, mut inputs, false, false)?
-    out
-}
-
-pub fn run_trace(compiled: CompiledModel, mut inputs: Map<str, Tensor>, trace: bool) -> Map<str, Tensor> fails { RunError } {
-    let (out, _) = run_core(compiled, mut inputs, trace, false)?
-    out
-}
-
-pub fn run_profiled(compiled: CompiledModel, mut inputs: Map<str, Tensor>) -> (Map<str, Tensor>, Vec<OpStat>) fails { RunError } {
-    run_core(compiled, mut inputs, false, true)?
-}
-
-priv fn run_core(compiled: CompiledModel, mut inputs: Map<str, Tensor>, trace: bool, record: bool) -> (Map<str, Tensor>, Vec<OpStat>) fails { RunError } {
     let values = Values { weights: compiled.weights, made: Map.new() }
     for name in compiled.inputs {
         match inputs.shift_remove(name.clone()) {
@@ -296,20 +276,12 @@ priv fn run_core(compiled: CompiledModel, mut inputs: Map<str, Tensor>, trace: b
             .None => fail rerr("missing input \"$name\""),
         }
     }
-    let stats: Vec<OpStat> = Vec.new()
     for step in 0..compiled.nodes.len() {
         let node = compiled.nodes[step]
-        let t0 = std.perf.now_ns()
         let result = exec_node(node, values) catch {
             RunError { message } => fail rerr("${node.op} (${node.name}): ${message}"),
         }
-        let t1 = std.perf.now_ns()
         if node.outputs.len() != 1u64 { fail rerr("node ${node.name} has ${node.outputs.len()} outputs; expected 1") }
-        if record { stats.push(OpStat { op: node.op.clone(), node: node.name.clone(), ns: t1 - t0 }) }
-        if trace {
-            let line = "${node.name} ${node.op} -> ${node.outputs[0u64]} ${std.text.show(result.shape)}\n"
-            dbg(line)
-        }
         values.made.insert(node.outputs[0u64].clone(), result)
         for name in compiled.done[step] { let _ = values.made.shift_remove(name.clone()) }
     }
@@ -318,5 +290,5 @@ priv fn run_core(compiled: CompiledModel, mut inputs: Map<str, Tensor>, trace: b
         let t = get_any(values, name)?
         out.insert(name.clone(), t.to_owned())
     }
-    (out, stats)
+    out
 }

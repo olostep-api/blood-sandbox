@@ -5,7 +5,7 @@ The [MIT license](LICENSE) covers Blood Sandbox's original software and document
 | Component | Use | Terms and provenance |
 | --- | --- | --- |
 | [Blood 0.0.23](https://github.com/anomalyco/blood) | Host and guest builds, in-guest compiler and standard library | [MIT](https://github.com/anomalyco/blood/blob/v0.0.23/LICENSE) |
-| [Blood Browser 0.1.1](https://github.com/context-dot-dev/blood-browser) | Browser inside the guest | [MIT](https://github.com/context-dot-dev/blood-browser/blob/v0.1.1/LICENSE) and [third-party notices](https://github.com/context-dot-dev/blood-browser/blob/v0.1.1/THIRD-PARTY.md) |
+| [Blood Browser 0.1.14](https://github.com/context-dot-dev/blood-browser) | Browser inside the guest | [MIT](https://github.com/context-dot-dev/blood-browser/blob/v0.1.14/LICENSE) and [third-party notices](https://github.com/context-dot-dev/blood-browser/blob/v0.1.14/THIRD-PARTY.md) |
 | Blood `pdf` and `image` packages 0.0.23 | PDF structure and JPEG decoding in [`reader/`](reader/README.md), trimmed | [MIT](reader/pkg/pdf/LICENSE) |
 | [bloodonnx](https://github.com/kishorek/bloodonnx) at `74c4abde` | Runs the letter model in `reader/`, changed to use less memory | [MIT](reader/pkg/bloodonnx/LICENSE) |
 | [PP-OCRv5 English recognition model](https://github.com/PaddlePaddle/PaddleOCR) | Reads scanned pages in the optional `pdf` pack; fetched from [hemoglyph](https://github.com/kishorek/hemoglyph) by digest | [Apache-2.0](https://github.com/PaddlePaddle/PaddleOCR/blob/main/LICENSE) |
