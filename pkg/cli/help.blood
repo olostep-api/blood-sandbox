@@ -18,6 +18,7 @@ Run code
   scrape         Turn one live page into Markdown
   map            List links on a page or explore a site by depth
   crawl          Follow same-host links and return Markdown as JSON Lines
+  drive          Start a web app in a session, use its pages and check them
   doctor         Check host and runtime configuration without booting
 
 Sessions
@@ -103,6 +104,37 @@ Examples:
   blood-sandbox browser screenshot olostep.com --allow-all-hosts -o full.png
   blood-sandbox browser markdown www.olostep.com/quote --allow-host www.olostep.com --screenshot quote.png
   blood-sandbox --json browser markdown - < page.html
+""",
+        "drive" => """
+Usage: blood-sandbox drive --session ID --start 'COMMAND' STEPS.json|-
+
+Start a web app inside a session, use it like a person would, and print
+what the page shows. The app stops when the command returns. Files in the
+session stay. Exits 1 at the first step that fails, with the app's output.
+
+STEPS is a JSON list. The first step opens http://127.0.0.1:PORT/ or
+http://localhost:PORT/. The app must listen on that port, 1024 or higher.
+Later open steps can use a path such as /login.
+  open url           click target       fill target value   type target text
+  select target value                   press key [target]  hover target
+  expect target text wait target|ms     back, forward, reload
+  text [target]      eval expression    snapshot, network
+A target is a CSS selector. Except for expect and text, it can also be a ref
+such as @e3 from a snapshot. expect waits up to 3 seconds for its text.
+
+Requires a session created with --browser. No internet access. All steps
+share one 15 second command limit, including the time the app needs to start.
+
+Examples:
+  blood-sandbox create --name demo --languages python --browser
+  blood-sandbox write demo app.py < app.py
+  blood-sandbox drive --session demo --start 'python3 app.py' steps.json
+
+steps.json:
+  [{"action": "open", "url": "http://127.0.0.1:8000/"},
+   {"action": "fill", "target": "#name", "value": "Ada"},
+   {"action": "click", "target": "button"},
+   {"action": "expect", "target": "#status", "text": "Saved"}]
 """,
         "scrape" => """
 Usage: blood-sandbox scrape URL [-o PAGE.md] [--screenshot PAGE.png]

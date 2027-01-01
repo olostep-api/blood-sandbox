@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 
 CACHE = Path('.build')
 BLOOD = 'blood-0.0.23-linux-arm64.tar.gz'
@@ -28,7 +29,7 @@ def selection(value):
 
 
 def owner(name):
-    if name.startswith('blood-browser-'):
+    if name.startswith(('blood-browser-', 'bloodwright-')):
         return 'browser'
     if name.startswith('node-'):
         return 'node'
@@ -46,10 +47,14 @@ def packages(arch='arm64'):
     if arch == 'amd64':
         yield 'blood-0.0.23-linux-x86_64.tar.gz', '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a', None
         yield 'blood-browser-linux-x64.gz', '415e7da0b603b87ada0b6d73ee000b3125f3924b2be27360ba12cc6a5bdd13cd', None
+        wheel = 'bloodwright-0.7.0-py3-none-manylinux_2_36_x86_64.whl'
+        yield wheel, 'dae3c4d1eb3c3550913ea09622a7b8c35807f8e24e4fce6ecc2a4c4e3d30ad7a', 'https://files.pythonhosted.org/packages/13/be/fe34a9ec8fa97dab695ea163476faf19fac3f97566885247d09b26eb642c/' + wheel
         node = 'node-v22.24.0-linux-x64.tar.xz'
         yield node, 'd97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2', 'https://nodejs.org/dist/v22.24.0/' + node
     else:
         yield 'blood-browser-linux-arm64.gz', 'f3b0df5dc4b78b1e15170cfdef8dfdad90ca0632b6ed51c59e82dc6a634d992d', None
+        wheel = 'bloodwright-0.7.0-py3-none-manylinux_2_36_aarch64.whl'
+        yield wheel, 'b2edd032273d4230af13f3df9f993655c84101e22a9ffa752417dc6463c788ae', 'https://files.pythonhosted.org/packages/84/31/88947f3ad983169c71f69d423cab2e9d9bcc187aee5381ff3148d285d08d/' + wheel
         yield BLOOD, 'd91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e', None
         yield NODE, '2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152', 'https://nodejs.org/dist/v22.24.0/' + NODE
     for entry in Path(f'images/debian-{arch}.lock').read_text().splitlines():
@@ -103,7 +108,13 @@ def install(fs, arch, selected):
             continue
         path = CACHE / name
         verify(path, digest)
-        if owner(name) == 'browser':
+        if name.startswith('bloodwright-'):
+            # Only the native driver. The Python package in the same wheel is unused.
+            with zipfile.ZipFile(path) as wheel:
+                folder = 'linux-x64' if arch == 'amd64' else 'linux-arm64'
+                fs.add('bin/bloodwright', wheel.read(f'bloodwright/_native/{folder}/bloodwright'))
+                fs.add('bloodwright-LICENSE', wheel.read('bloodwright-0.7.0.dist-info/licenses/LICENSE'), 0o100644)
+        elif owner(name) == 'browser':
             import gzip
             fs.add('bin/blood-browser', gzip.decompress(path.read_bytes()))
             fs.add('offline.html', Path('examples/browser/offline.html').read_bytes(), 0o100444)
@@ -125,6 +136,11 @@ def install(fs, arch, selected):
         pack = {'python3': 'python', 'bash': 'bash'}.get(cmd, 'blood')
         if pack in selected:
             fs.add('bin/' + cmd, target.encode(), 0o120777)
+    if 'base' in selected:
+        # Without this, a server told to listen on "localhost" cannot start.
+        if 'etc' not in fs.names:
+            fs.add('etc', mode=0o40755)
+        fs.add('etc/hosts', b'127.0.0.1 localhost\n', 0o100644)
 
 
 if __name__ == '__main__':

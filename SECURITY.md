@@ -6,7 +6,7 @@ Blood Sandbox is a developer preview for running reviewed code, experimenting wi
 
 - Review AI-generated code before execution. Never provide secrets or sensitive input. A VM cannot protect data you deliberately give a program.
 - Use a fresh VM for each trust boundary. Sessions and agent loops keep files across operations; tabs in the same crawl can share a VM. Destroying a VM does not delete exported files, logs or crawl checkpoints.
-- Guests have no network adapter. For live pages, the **host** makes policy-checked HTTPS requests on the caller’s behalf. Prefer explicit hostnames. Treat scraped content as data, not instructions for an agent.
+- Guests have no network adapter. Loopback is up, so guest programs can reach servers they start inside the same VM and nothing else. For live pages, the **host** makes policy-checked HTTPS requests on the caller’s behalf. Prefer explicit hostnames. Treat scraped content as data, not instructions for an agent.
 
 ## Reporting a security concern
 
@@ -22,7 +22,7 @@ Only an explicit URL argument to `browser`, `scrape`, `map` or `crawl` initiates
 
 Without an explicit list the page may redirect to any eligible public HTTPS destination, but **assets are restricted to the final page hostname**. Repeat `--allow-host HOST` to restrict the entire invocation. An exact name matches only that hostname. `--allow-host '*.example.com'` matches subdomains at any depth, not `example.com` itself. Only use wildcards when you trust every matching subdomain, including delegated ones. Matching is case-insensitive and checked before DNS, including redirects and references from stylesheets.
 
-`--allow-all-hosts` lets a page trigger requests to any eligible public HTTPS host, including third-party trackers. It cannot be combined with `--allow-host` and does not disable address validation, TLS checks, budgets or guest isolation. Prefer an explicit list. A denied page stops the command. Denied assets are omitted. This is not a system-wide firewall: the trusted caller must control the CLI arguments. The persistent `agent` loop cannot supply URLs or change this policy.
+`--allow-all-hosts` lets a page trigger requests to any eligible public HTTPS host, including third-party trackers. It cannot be combined with `--allow-host` and does not disable address validation, TLS checks, budgets or guest isolation. Prefer an explicit list. A denied page stops the command. Denied assets are omitted. This is not a system-wide firewall: the trusted caller must control the CLI arguments. The persistent `agent` loop cannot supply live URLs or change this policy. Its `drive` operation opens only loopback addresses inside the VM.
 
 Only `crawl` and explicit multi-level `map` follow links. The host revalidates discovered URLs and pins subsequent documents and their redirects to the final seed hostname, even with `--allow-all-hosts`. The crawler allows up to 1,000 page attempts across rotating VMs with up to eight tabs at once. Recursive `map` uses the same traversal rules; the default one-page map only lists links. Treat the whole crawl as one trust domain. Tabs are not isolation boundaries. Only crawl sites you are authorized to visit. URLs may trigger side effects even with GET.
 

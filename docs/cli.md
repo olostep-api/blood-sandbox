@@ -24,6 +24,7 @@ blood-sandbox run -- uname --help   # Show help for uname inside the guest
 | `doctor` | Check the host and selected runtime packs without booting. |
 | `create --name ID [--ttl 10m]` | Start a [session](#sessions) with a reusable workspace. |
 | `exec ID FILE` or `exec ID -- COMMAND` | Run a file or command in that session. |
+| `drive --session ID --start 'COMMAND' STEPS.json` | [Start a web app in that session](#test-a-web-app), use its pages and check them. |
 | `write ID NAME` or `read ID NAME` | Copy text from stdin to the workspace or return a file on stdout. |
 | `ls` | List your sessions. |
 | `inspect ID` | Check readiness and network status. |
@@ -143,9 +144,35 @@ Each command starts a new process. The workspace lasts until you destroy the VM 
 
 </details>
 
+## Test a web app
+
+`drive` starts an app inside a session, opens its pages in Blood Browser, and clicks, types and checks text using [Bloodwright](https://github.com/raihankhan-rk/bloodwright). Everything stays in the VM.
+
+~~~sh
+blood-sandbox create --name demo --languages python --browser
+blood-sandbox write demo app.py < app.py
+blood-sandbox drive --session demo --start 'python3 app.py' - <<'JSON'
+[{"action": "open", "url": "http://127.0.0.1:8000/"},
+ {"action": "fill", "target": "#name", "value": "Ada"},
+ {"action": "click", "target": "button"},
+ {"action": "expect", "target": "#status", "text": "Saved"}]
+JSON
+~~~
+
+It prints each step, then the final page as an outline and any console errors. The exit code is 1 if a step fails, and stderr has the reason and the app's output. With `--json`, read `steps`, `page`, `url`, `title` and `consoleErrors`.
+
+- The first step must open `http://127.0.0.1:PORT/` or `http://localhost:PORT/`. Later `open` steps can use a path.
+- The app must listen on that port within 6 seconds. Use port 1024 or higher, because the app does not run as root.
+- After a click, use `expect` to wait up to 3 seconds for the next page. `text` reads what is there now.
+- The app stops when the command returns. Files stay in the session, but in-memory state does not.
+- All steps share one command, so the limit is about 14 seconds and 64 steps. Pages over 200 KB as an outline are left out; read parts with `text`.
+- There is no internet access. For live pages, use [`browser`, `scrape` or `crawl`](#blood-browser).
+
+See `blood-sandbox help drive` for every action.
+
 ## For agents
 
-Use `blood-sandbox --json help` to discover operations, limits and examples. If your agent can keep a subprocess open, use the [JSON Lines loop](../README.md#for-agents). It can read and write guest files, execute commands, run source and render a workspace page. It cannot choose a host path, fetch a URL or access a different VM.
+Use `blood-sandbox --json help` to discover operations, limits and examples. If your agent can keep a subprocess open, use the [JSON Lines loop](../README.md#for-agents). It can read and write guest files, execute commands, run source and render a workspace page. It can also [test a web app](#test-a-web-app) that it starts in its own VM. It cannot open a live website, choose a host path or access a different VM.
 
 For tools that launch a separate process per call, use a named VM:
 
@@ -234,7 +261,7 @@ blood-sandbox crawl https://docs.olostep.com --limit 1000 --max-depth 3 \
 
 Discovery ignores fragments, self-links, `nofollow`, download links and common non-HTML extensions. The browser samples up to 1,024 unique links or about 256 KiB of URL characters per page. Query strings remain distinct. `--allow-host` and `--allow-all-hosts` control the starting URL, redirects and assets. **Neither expands traversal** beyond the final starting hostname. Use only trusted sites you have permission to crawl.
 
-`crawl` outputs JSON Lines with `url`, `depth`, `markdown` and `assets` on success. A failed child fetch produces an `error` record instead. A failed starting page, VM failure or exhausted job budget fails the command. Plain stdout flushes complete lines, so check the exit status even after receiving results. v0.1.11 caps **each JSON line** at 1 MiB. `-o` streams to a private temporary file and publishes a new file only on success. Use `--json crawl ... -o FILE` for large agent jobs: the single JSON response still limits inline stdout to 1 MiB. Check `count`, `failed`, `vms` and `downloadBytes`. The persistent `agent` cannot initiate web jobs.
+`crawl` outputs JSON Lines with `url`, `depth`, `markdown` and `assets` on success. A failed child fetch produces an `error` record instead. A failed starting page or exhausted job budget fails the command. A child page whose browser VM fails three times is also recorded with an `error`. Plain stdout flushes complete lines, so check the exit status even after receiving results. Each JSON line is capped at 1 MiB. `-o` streams to a private temporary file and publishes a new file only on success. Use `--json crawl ... -o FILE` for large agent jobs: the single JSON response still limits inline stdout to 1 MiB. Check `count`, `failed`, `vms` and `downloadBytes`. The persistent `agent` cannot initiate web jobs.
 
 ### Render your own HTML
 
